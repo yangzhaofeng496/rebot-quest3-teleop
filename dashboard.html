@@ -999,8 +999,8 @@
       el.innerHTML = `<span class="dot"></span>${text}`;
     }
 
-    async function callApi(url, method = 'POST') {
-      const res = await fetch(url, { method });
+    async function callApi(url) {
+      const res = await fetch(url, { cache: 'no-store' });
       const raw = await res.text();
       let data = {};
       try {
@@ -1024,7 +1024,7 @@
       btnArmToggle.textContent = armProcRunning ? '正在停止...' : '正在启动...';
       try {
         prevArmExitShown = null;
-        await callApi(endpoint, 'POST');
+        await callApi(endpoint);
         errBanner.classList.remove('show');
       } catch (err) {
         errBanner.textContent = `机械臂程序操作失败: ${err.message}`;
@@ -1037,7 +1037,7 @@
 
     btnQuestLaunch.addEventListener('click', async () => {
       try {
-        await callApi('/api/quest/launch', 'POST');
+        await callApi('/api/quest/launch');
         errBanner.classList.remove('show');
       } catch (err) {
         errBanner.textContent = `启动 Quest 3 失败: ${err.message}`;
@@ -1048,7 +1048,7 @@
     btnCanToggle.addEventListener('click', async () => {
       const endpoint = canActive ? '/api/can/stop' : '/api/can/start';
       try {
-        await callApi(endpoint, 'GET');
+        await callApi(endpoint);
         errBanner.classList.remove('show');
       } catch (err) {
         errBanner.textContent = `CAN 切换请求失败: ${err.message}`;
@@ -1060,7 +1060,7 @@
       btnCheckUpdate.disabled = true;
       btnCheckUpdate.textContent = '检查中...';
       try {
-        const d = await callApi('/api/update/check', 'POST');
+        const d = await callApi('/api/update/check');
         if (d.status === 'error') {
           errBanner.textContent = d.message || '检查更新失败';
           errBanner.classList.add('show');
@@ -1080,7 +1080,7 @@
     btnUpdate.addEventListener('click', async () => {
       btnUpdate.disabled = true;
       try {
-        await callApi('/api/update/install', 'POST');
+        await callApi('/api/update/install');
         errBanner.classList.remove('show');
       } catch (err) {
         errBanner.textContent = `下载/安装更新失败: ${err.message}`;

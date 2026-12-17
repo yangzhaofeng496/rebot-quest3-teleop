@@ -283,7 +283,7 @@
     btnRefresh.addEventListener('click', loadSessions);
     btnOpenFinder.addEventListener('click', async () => {
       if (!currentId) return;
-      await fetch(`/api/logs/open?id=${encodeURIComponent(currentId)}`, { method: 'POST' });
+      await fetch(`/api/logs/open?id=${encodeURIComponent(currentId)}`, { cache: 'no-store' });
     });
 
     loadSessions();
