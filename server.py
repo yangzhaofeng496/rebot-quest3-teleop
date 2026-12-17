@@ -346,7 +346,7 @@ class _RobotTelemetryProtocol(asyncio.DatagramProtocol):
     """Receive non-blocking localhost UDP robot state from run_rebot_vr_rs.py."""
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
-        global ROBOT_UDP_TELEMETRY, ROBOT_UDP_MONO
+        global ROBOT_UDP_TELEMETRY, ROBOT_UDP_MONO, _LAST_SPEED_SYNC_MONO
         try:
             parsed = json.loads(data.decode("utf-8"))
         except Exception:
