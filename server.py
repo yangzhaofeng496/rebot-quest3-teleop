@@ -885,6 +885,76 @@ SPEED_STATE: dict[str, float] = {"arm_scale": 1.0, "gripper_scale": 1.0}
 _LAST_SPEED_SYNC_MONO: float = 0.0
 _SPEED_SOCK = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
+FORWARD_YAW_RAD: float = 0.0
+LATEST_HEAD_POSE: dict[str, Any] | None = None
+LATEST_HEAD_MONO: float = 0.0
+
+
+def _record_head_pose(payload: dict[str, Any]) -> None:
+    global LATEST_HEAD_POSE, LATEST_HEAD_MONO
+    head = payload.get("head")
+    if isinstance(head, dict) and isinstance(head.get("quat"), (list, tuple)) and len(head["quat"]) == 4:
+        LATEST_HEAD_POSE = head
+        LATEST_HEAD_MONO = time.monotonic()
+
+
+def _yaw_rad_from_head_quat(quat_xyzw: list[float] | tuple[float, ...]) -> float:
+    qx, qy, qz, qw = (float(v) for v in quat_xyzw)
+    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if norm < 1e-8:
+        raise ValueError("头显四元数无效")
+    qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+    fx = -2.0 * (qx * qz + qw * qy)
+    fz = 2.0 * (qx * qx + qy * qy) - 1.0
+    hnorm = math.hypot(fx, fz)
+    if hnorm < 1e-3:
+        raise ValueError("请平视正前方后再点击校准")
+    return math.atan2(fx / hnorm, -fz / hnorm)
+
+
+def _rotate_pose_yaw_y(pose: dict[str, Any], yaw_rad: float) -> dict[str, Any]:
+    c = math.cos(yaw_rad)
+    s = math.sin(yaw_rad)
+    ch = math.cos(0.5 * yaw_rad)
+    sh = math.sin(0.5 * yaw_rad)
+    out = dict(pose)
+    pos = pose.get("pos")
+    if isinstance(pos, (list, tuple)) and len(pos) == 3:
+        x, y, z = float(pos[0]), float(pos[1]), float(pos[2])
+        out["pos"] = [x * c + z * s, y, -x * s + z * c]
+    quat = pose.get("quat")
+    if isinstance(quat, (list, tuple)) and len(quat) == 4:
+        qx, qy, qz, qw = float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])
+        out["quat"] = [
+            ch * qx + sh * qz,
+            ch * qy + sh * qw,
+            ch * qz - sh * qx,
+            ch * qw - sh * qy,
+        ]
+    return out
+
+
+def _apply_forward_yaw_to_payload(payload: dict[str, Any], yaw_rad: float) -> dict[str, Any]:
+    if abs(yaw_rad) <= 1e-6:
+        return payload
+    controllers = payload.get("controllers")
+    if not isinstance(controllers, dict):
+        return payload
+    new_controllers = dict(controllers)
+    for side in ("left", "right"):
+        ctrl = controllers.get(side)
+        if not isinstance(ctrl, dict):
+            continue
+        new_ctrl = dict(ctrl)
+        if isinstance(ctrl.get("grip"), dict):
+            new_ctrl["grip"] = _rotate_pose_yaw_y(ctrl["grip"], yaw_rad)
+        if isinstance(ctrl.get("aim"), dict):
+            new_ctrl["aim"] = _rotate_pose_yaw_y(ctrl["aim"], yaw_rad)
+        new_controllers[side] = new_ctrl
+    out = dict(payload)
+    out["controllers"] = new_controllers
+    return out
+
 
 def _send_speed_udp() -> None:
     try:
@@ -1018,6 +1088,8 @@ def _current_dashboard_snapshot() -> dict[str, Any]:
         "arm_proc": ARM_MANAGER.snapshot(),
         "update": UPDATE_MANAGER.snapshot(),
         "speed": dict(SPEED_STATE),
+        "forward_yaw_deg": round(math.degrees(FORWARD_YAW_RAD), 1),
+        "head_ready": bool(LATEST_HEAD_POSE is not None and (time.monotonic() - LATEST_HEAD_MONO) < 2.0),
     }
 
 
@@ -1126,6 +1198,29 @@ async def process_http(
             return build_http_response(HTTPStatus.OK, "application/json; charset=utf-8", body)
         except Exception as exc:
             body = json.dumps({"ok": False, "message": f"速度参数无效: {exc}"}, ensure_ascii=False).encode("utf-8")
+            return build_http_response(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", body)
+    if path == "/api/calibrate_forward":
+        global FORWARD_YAW_RAD
+        try:
+            if (qs.get("reset") or [""])[0] in ("1", "true", "yes"):
+                FORWARD_YAW_RAD = 0.0
+                msg = "已重置正前方朝向为 0.0°"
+            elif (qs.get("yaw_deg") or [None])[0] is not None:
+                FORWARD_YAW_RAD = math.radians(float(qs["yaw_deg"][0]))
+                msg = f"已设置正前方偏航角 {math.degrees(FORWARD_YAW_RAD):+.1f}°"
+            elif (qs.get("delta_deg") or [None])[0] is not None:
+                FORWARD_YAW_RAD += math.radians(float(qs["delta_deg"][0]))
+                msg = f"已微调正前方偏航角至 {math.degrees(FORWARD_YAW_RAD):+.1f}°"
+            else:
+                if LATEST_HEAD_POSE is None or (time.monotonic() - LATEST_HEAD_MONO) > 2.0:
+                    raise RuntimeError("未检测到 Quest 3 头显姿态，请先戴上头显并进入 MR/VR 会话")
+                FORWARD_YAW_RAD = _yaw_rad_from_head_quat(LATEST_HEAD_POSE["quat"])
+                msg = f"已将当前头显朝向设为正前方 ({math.degrees(FORWARD_YAW_RAD):+.1f}°)"
+            deg = round(math.degrees(FORWARD_YAW_RAD), 1)
+            body = json.dumps({"ok": True, "yaw_deg": deg, "message": msg}, ensure_ascii=False).encode("utf-8")
+            return build_http_response(HTTPStatus.OK, "application/json; charset=utf-8", body)
+        except Exception as exc:
+            body = json.dumps({"ok": False, "message": str(exc)}, ensure_ascii=False).encode("utf-8")
             return build_http_response(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", body)
     if path == "/api/arm/stop":
         ok, msg = ARM_MANAGER.stop()
@@ -1347,6 +1442,9 @@ async def run_server(args: argparse.Namespace) -> None:
                 recv_ns = time.monotonic_ns()
                 payload = json.loads(message)
                 payload["received_monotonic_ns"] = recv_ns
+                _record_head_pose(payload)
+                if abs(FORWARD_YAW_RAD) > 1e-6:
+                    payload = _apply_forward_yaw_to_payload(payload, FORWARD_YAW_RAD)
 
                 if v1_forwarder is not None:
                     v1_forwarder.send(payload)

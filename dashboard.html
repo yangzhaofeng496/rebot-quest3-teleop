@@ -476,6 +476,8 @@
       <button id="btn-vr" class="btn" type="button" disabled>进入 VR 采集</button>
       <button id="btn-stop" class="btn danger" type="button" style="display:none">退出 XR</button>
       <button id="btn-can-toggle" class="btn" type="button">连接 CAN 直读电机</button>
+      <button id="btn-calibrate-forward" class="btn" type="button" title="面朝机械臂正前方点击，将当前头显朝向设为向前 (+X)">校准正前方</button>
+      <button id="btn-reset-forward" class="btn" type="button" style="display:none" title="重置正前方偏航角为 0°">归零朝向</button>
       <a class="btn" href="/logs">日志排查</a>
       <button id="btn-check-update" class="btn" type="button">检查更新</button>
       <button id="btn-update" class="btn primary" type="button" style="display:none">Update</button>
@@ -1027,6 +1029,8 @@
     const btnArmToggle = document.getElementById('btn-arm-toggle');
     const btnQuestLaunch = document.getElementById('btn-quest-launch');
     const btnCanToggle = document.getElementById('btn-can-toggle');
+    const btnCalibrateForward = document.getElementById('btn-calibrate-forward');
+    const btnResetForward = document.getElementById('btn-reset-forward');
     const btnCheckUpdate = document.getElementById('btn-check-update');
     const btnUpdate = document.getElementById('btn-update');
     const errBanner = document.getElementById('err-banner');
@@ -1162,6 +1166,29 @@
       }
     });
 
+    btnCalibrateForward.addEventListener('click', async () => {
+      btnCalibrateForward.disabled = true;
+      try {
+        await callApi('/api/calibrate_forward');
+        errBanner.classList.remove('show');
+      } catch (err) {
+        errBanner.textContent = `校准正前方失败: ${err.message}`;
+        errBanner.classList.add('show');
+      } finally {
+        btnCalibrateForward.disabled = false;
+      }
+    });
+
+    btnResetForward.addEventListener('click', async () => {
+      try {
+        await callApi('/api/calibrate_forward?reset=1');
+        errBanner.classList.remove('show');
+      } catch (err) {
+        errBanner.textContent = `归零朝向失败: ${err.message}`;
+        errBanner.classList.add('show');
+      }
+    });
+
     async function runUpdateCheck() {
       btnCheckUpdate.disabled = true;
       btnCheckUpdate.textContent = '检查中...';
@@ -1291,6 +1318,17 @@
       canActive = Boolean(canPoll.active);
       btnCanToggle.textContent = canActive ? '断开 CAN 直读' : '连接 CAN 直读电机';
       btnCanToggle.className = canActive ? 'btn danger' : 'btn';
+
+      const yawDeg = Number(snap.forward_yaw_deg || 0);
+      if (Math.abs(yawDeg) >= 0.1) {
+        btnCalibrateForward.textContent = `校准正前方 (${yawDeg >= 0 ? '+' : ''}${yawDeg.toFixed(1)}°)`;
+        btnCalibrateForward.className = 'btn primary';
+        btnResetForward.style.display = 'inline-flex';
+      } else {
+        btnCalibrateForward.textContent = '校准正前方';
+        btnCalibrateForward.className = 'btn';
+        btnResetForward.style.display = 'none';
+      }
 
       if (canPoll.error) {
         errBanner.textContent = `CAN 直读异常: ${canPoll.error}`;
