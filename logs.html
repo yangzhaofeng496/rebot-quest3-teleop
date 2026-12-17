@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ReBot B601-RS 会话日志与故障排查</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: rgba(23, 32, 51, 0.9);
+      --muted: #1e293b;
+      --border: rgba(148, 163, 184, 0.22);
+      --text: #f8fafc;
+      --sub: #94a3b8;
+      --green: #22c55e;
+      --blue: #38bdf8;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at 20% 0%, #1e293b 0%, #0f172a 60%, #090e1a 100%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 14px 18px;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+    }
+    .topbar h1 { margin: 0; font-size: 17px; }
+    .topbar span { font-size: 12px; color: var(--sub); }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 13px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: #273248;
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .btn:hover { background: #334155; }
+    .btn.primary { background: #1d4ed8; border-color: rgba(56, 189, 248, 0.5); }
+    .layout {
+      display: grid;
+      grid-template-columns: 330px 1fr;
+      gap: 14px;
+      flex: 1;
+      min-height: 0;
+    }
+    @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } }
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      min-height: 560px;
+    }
+    .panel-head {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      font-size: 14px;
+      font-weight: 700;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .list {
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .sess-item {
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.65);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .sess-item:hover { border-color: rgba(56, 189, 248, 0.55); }
+    .sess-item.active { border-color: var(--blue); background: rgba(12, 74, 110, 0.35); }
+    .sess-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .sess-id { font-family: var(--mono); font-size: 12.5px; font-weight: 700; }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .badge.ok { background: rgba(20, 83, 45, 0.6); color: #86efac; }
+    .badge.err { background: rgba(127, 29, 29, 0.7); color: #fca5a5; }
+    .sess-sub { font-size: 11.5px; color: var(--sub); word-break: break-all; }
+    .detail-body {
+      padding: 14px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .sec-title { font-size: 13px; font-weight: 700; color: var(--blue); margin-bottom: 6px; }
+    .box {
+      background: rgba(15, 23, 42, 0.75);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 12.5px;
+    }
+    table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid rgba(148, 163, 184, 0.14); }
+    th { color: var(--sub); font-weight: 600; }
+    pre {
+      margin: 0;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-all;
+      color: #cbd5e1;
+      max-height: 260px;
+      overflow-y: auto;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>ReBot B601-RS 会话日志与故障排查</h1>
+      <span>自动汇总每次实机运行的 fault_report.json、events.jsonl 与 session.log</span>
+    </div>
+    <div class="actions">
+      <a class="btn primary" href="/dashboard">← 返回上位机面板</a>
+      <button id="btn-refresh" class="btn" type="button">刷新列表</button>
+      <button id="btn-open-finder" class="btn" type="button" disabled>在 Finder 中打开当前目录</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel">
+      <div class="panel-head">
+        <span>历史会话列表</span>
+        <span id="sess-count" style="font-size:12px;color:var(--sub)">0 条</span>
+      </div>
+      <div id="sess-list" class="list">加载中...</div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <span id="detail-title">请选择左侧会话</span>
+        <span id="detail-path" style="font-family:var(--mono);font-size:11px;color:var(--sub)"></span>
+      </div>
+      <div id="detail-body" class="detail-body">
+        <div class="box" style="color:var(--sub)">点击左侧任意会话即可查看 7 轴故障快照、母线电压、过流/掉使能事件与日志尾部。</div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const sessList = document.getElementById('sess-list');
+    const sessCount = document.getElementById('sess-count');
+    const detailTitle = document.getElementById('detail-title');
+    const detailPath = document.getElementById('detail-path');
+    const detailBody = document.getElementById('detail-body');
+    const btnRefresh = document.getElementById('btn-refresh');
+    const btnOpenFinder = document.getElementById('btn-open-finder');
+
+    let currentId = null;
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    }
+
+    async function loadSessions() {
+      const res = await fetch('/api/logs/sessions');
+      const data = await res.json();
+      const items = data.sessions || [];
+      sessCount.textContent = `${items.length} 条`;
+      if (items.length === 0) {
+        sessList.innerHTML = '<div class="box" style="color:var(--sub)">暂无会话日志，点击上位机“启动机械臂程序”后会自动生成。</div>';
+        return;
+      }
+      sessList.innerHTML = '';
+      for (const it of items) {
+        const div = document.createElement('div');
+        const hasErr = it.has_fault_report || it.fault_count > 0 || it.unexpected_disable_count > 0;
+        div.className = `sess-item ${it.id === currentId ? 'active' : ''}`.trim();
+        div.innerHTML = `
+          <div class="sess-top">
+            <span class="sess-id">${esc(it.id)}</span>
+            <span class="badge ${hasErr ? 'err' : 'ok'}">${hasErr ? '异常/故障' : '正常'}</span>
+          </div>
+          <div class="sess-sub">${esc(it.mtime_iso)} · 故障:${it.fault_count} · 意外掉使能:${it.unexpected_disable_count}</div>
+          ${it.fault_reason ? `<div class="sess-sub" style="color:#fca5a5">${esc(it.fault_reason)}</div>` : ''}
+        `;
+        div.addEventListener('click', () => selectSession(it.id));
+        sessList.appendChild(div);
+      }
+      if (!currentId && items.length > 0) {
+        selectSession(items[0].id);
+      }
+    }
+
+    async function selectSession(id) {
+      currentId = id;
+      btnOpenFinder.disabled = false;
+      document.querySelectorAll('.sess-item').forEach(el => {
+        el.classList.toggle('active', el.querySelector('.sess-id')?.textContent === id);
+      });
+      const res = await fetch(`/api/logs/session?id=${encodeURIComponent(id)}`);
+      const d = await res.json();
+      detailTitle.textContent = `会话详情: ${d.id}`;
+      detailPath.textContent = d.path || '';
+
+      const fr = d.fault_report;
+      const hw = fr?.hardware_snapshot || {};
+      const joints = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_yaw', 'wrist_roll', 'gripper'];
+
+      let html = '';
+      if (fr) {
+        html += `<div class="box" style="border-color:rgba(239,68,68,0.5)">
+          <div class="sec-title" style="color:#fca5a5">故障原因</div>
+          <div>${esc(fr.reason)} (${esc(fr.generated_at)})</div>
+        </div>`;
+      }
+
+      if (Object.keys(hw).length > 0) {
+        html += `<div class="box"><div class="sec-title">7 轴硬件快照 (fault_report.json)</div><table>
+          <thead><tr><th>关节</th><th>状态码</th><th>故障码</th><th>VBUS</th><th>电流 iq</th><th>温度</th><th>角度</th><th>故障解析</th></tr></thead><tbody>`;
+        for (const j of joints) {
+          const info = hw[j] || {};
+          const c = info.cached || {};
+          const labels = (info.fault_labels || info.fault_report_labels || []).join(', ');
+          html += `<tr>
+            <td>${j}</td>
+            <td>${c.status_code ?? '--'}</td>
+            <td>${c.fault_code ?? '--'}</td>
+            <td>${info.vbus_v != null ? Number(info.vbus_v).toFixed(2) + 'V' : '--'}</td>
+            <td>${info.iq_filtered_a != null ? Number(info.iq_filtered_a).toFixed(2) + 'A' : '--'}</td>
+            <td>${c.t_mos_c != null ? Number(c.t_mos_c).toFixed(0) + '°C' : '--'}</td>
+            <td>${info.pos_deg != null ? Number(info.pos_deg).toFixed(1) + '°' : '--'}</td>
+            <td style="color:${labels ? '#fca5a5' : '#86efac'}">${esc(labels || '正常')}</td>
+          </tr>`;
+        }
+        html += `</tbody></table></div>`;
+      }
+
+      const evs = (d.events || []).filter(e => e.event !== 'startup_hardware_snapshot');
+      html += `<div class="box"><div class="sec-title">关键事件流 (events.jsonl 最近 ${evs.length} 条)</div>
+        <pre>${esc(evs.map(e => `${e.ts_iso} [${e.event}] ${e.error || e.reason || e.action || e.joint || ''}`).join('\n') || '无事件')}</pre>
+      </div>`;
+
+      html += `<div class="box"><div class="sec-title">运行日志尾部 (session.log)</div>
+        <pre>${esc((d.session_log_tail || []).join('\n') || '无 session.log')}</pre>
+      </div>`;
+
+      detailBody.innerHTML = html;
+    }
+
+    btnRefresh.addEventListener('click', loadSessions);
+    btnOpenFinder.addEventListener('click', async () => {
+      if (!currentId) return;
+      await fetch(`/api/logs/open?id=${encodeURIComponent(currentId)}`, { method: 'POST' });
+    });
+
+    loadSessions();
+  </script>
+</body>
+</html>

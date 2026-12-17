@@ -426,15 +426,19 @@
       <span id="robot-source-pill" class="pill"><span class="dot"></span>机械臂：离线</span>
       <span id="torque-pill" class="pill"><span class="dot"></span>使能：未知</span>
       <span id="vr-pill" class="pill"><span class="dot"></span>VR 手柄：未连接</span>
+      <span id="adb-pill" class="pill"><span class="dot"></span>Quest 3 有线：检测中</span>
       <span id="xr-pill" class="pill"><span class="dot"></span>WebXR：检测中</span>
       <span id="hz-pill" class="pill">-- Hz</span>
     </div>
 
     <div class="actions">
+      <button id="btn-arm-toggle" class="btn primary" type="button">启动机械臂程序</button>
+      <button id="btn-quest-launch" class="btn xr" type="button">启动 Quest 3 程序</button>
       <button id="btn-ar" class="btn xr" type="button" disabled>进入 MR 透视 (AR)</button>
       <button id="btn-vr" class="btn" type="button" disabled>进入 VR 采集</button>
       <button id="btn-stop" class="btn danger" type="button" style="display:none">退出 XR</button>
-      <button id="btn-can-toggle" class="btn primary" type="button">连接 CAN 直读电机</button>
+      <button id="btn-can-toggle" class="btn" type="button">连接 CAN 直读电机</button>
+      <a class="btn" href="/logs">日志排查</a>
       <a class="btn" href="/" target="_blank" rel="noopener">简洁采集页</a>
     </div>
   </header>
@@ -956,7 +960,10 @@
     const robotSourcePill = document.getElementById('robot-source-pill');
     const torquePill = document.getElementById('torque-pill');
     const vrPill = document.getElementById('vr-pill');
+    const adbPill = document.getElementById('adb-pill');
     const hzPill = document.getElementById('hz-pill');
+    const btnArmToggle = document.getElementById('btn-arm-toggle');
+    const btnQuestLaunch = document.getElementById('btn-quest-launch');
     const btnCanToggle = document.getElementById('btn-can-toggle');
     const errBanner = document.getElementById('err-banner');
     const vrStateBadge = document.getElementById('vr-state-badge');
@@ -976,6 +983,7 @@
     const opBVal = document.getElementById('op-b-val');
 
     let canActive = false;
+    let armProcRunning = false;
     let prevVrActive = false;
     let latestSnapshot = null;
 
@@ -983,6 +991,39 @@
       el.className = `pill ${cls}`.trim();
       el.innerHTML = `<span class="dot"></span>${text}`;
     }
+
+    btnArmToggle.addEventListener('click', async () => {
+      const endpoint = armProcRunning ? '/api/arm/stop' : '/api/arm/start';
+      try {
+        const res = await fetch(endpoint, { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok && data.message) {
+          errBanner.textContent = data.message;
+          errBanner.classList.add('show');
+        } else {
+          errBanner.classList.remove('show');
+        }
+      } catch (err) {
+        errBanner.textContent = `机械臂程序操作失败: ${err.message}`;
+        errBanner.classList.add('show');
+      }
+    });
+
+    btnQuestLaunch.addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/quest/launch', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok && data.message) {
+          errBanner.textContent = data.message;
+          errBanner.classList.add('show');
+        } else {
+          errBanner.classList.remove('show');
+        }
+      } catch (err) {
+        errBanner.textContent = `启动 Quest 3 失败: ${err.message}`;
+        errBanner.classList.add('show');
+      }
+    });
 
     btnCanToggle.addEventListener('click', async () => {
       const endpoint = canActive ? '/api/can/stop' : '/api/can/start';
@@ -1005,9 +1046,29 @@
       latestSnapshot = snap;
       const robot = snap.robot || {};
       const canPoll = snap.can_poll || {};
+      const adb = snap.adb || {};
+      const armProc = snap.arm_proc || {};
+      armProcRunning = Boolean(armProc.running);
+      btnArmToggle.textContent = armProcRunning ? `停止机械臂 (PID ${armProc.pid})` : '启动机械臂程序';
+      btnArmToggle.className = armProcRunning ? 'btn danger' : 'btn primary';
+
+      if (adb.connected) {
+        setPill(adbPill, 'ok', `Quest 3 有线：已连接 (${adb.serial})`);
+        btnQuestLaunch.disabled = false;
+      } else if (adb.unauthorized) {
+        setPill(adbPill, 'warn', 'Quest 3 有线：未授权调试');
+        btnQuestLaunch.disabled = false;
+      } else if (adb.available === false) {
+        setPill(adbPill, '', 'Quest 3 有线：未装 ADB');
+        btnQuestLaunch.disabled = true;
+      } else {
+        setPill(adbPill, '', 'Quest 3 有线：未连接');
+        btnQuestLaunch.disabled = true;
+      }
+
       canActive = Boolean(canPoll.active);
       btnCanToggle.textContent = canActive ? '断开 CAN 直读' : '连接 CAN 直读电机';
-      btnCanToggle.className = canActive ? 'btn danger' : 'btn primary';
+      btnCanToggle.className = canActive ? 'btn danger' : 'btn';
 
       if (canPoll.error) {
         errBanner.textContent = `CAN 直读异常: ${canPoll.error}`;

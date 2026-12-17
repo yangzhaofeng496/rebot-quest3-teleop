@@ -14,16 +14,21 @@ import ctypes
 import json
 import math
 import os
+import shutil
+import signal
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
 import types
+from collections import deque
+from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.datastructures import Headers
@@ -41,6 +46,7 @@ else:
 
 HTML_PATH = Path(__file__).with_name("index.html")
 DASHBOARD_HTML_PATH = Path(__file__).with_name("dashboard.html")
+LOGS_HTML_PATH = Path(__file__).with_name("logs.html")
 VENDOR_THREE_DIR = (Path(__file__).resolve().parent / "vendor" / "three").resolve()
 URDF_RS_DIR = (
     Path(__file__).resolve().parent / "vendor" / "reBotArm_control_py" / "urdf" / "RS"
@@ -347,6 +353,355 @@ class _RobotTelemetryProtocol(asyncio.DatagramProtocol):
             ROBOT_UDP_MONO = time.monotonic()
 
 
+def _candidate_session_roots() -> list[Path]:
+    here = Path(__file__).resolve().parent
+    roots = [
+        here / "logs" / "sessions",
+        Path.home() / "ReBotTeleopLogs" / "sessions",
+        Path.home() / ".gemini" / "antigravity" / "scratch" / "quest3_pose_reader" / "logs" / "sessions",
+        Path.home() / ".gemini" / "antigravity" / "scratch" / "rebot-quest3-teleop" / "logs" / "sessions",
+    ]
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for r in roots:
+        resolved = r.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            out.append(resolved)
+    return out
+
+
+def _writable_session_root() -> Path:
+    here = Path(__file__).resolve().parent
+    if ".app/Contents/Resources" not in str(here) and os.access(here, os.W_OK):
+        return here / "logs" / "sessions"
+    return Path.home() / "ReBotTeleopLogs" / "sessions"
+
+
+def _find_adb_binary() -> str | None:
+    candidates = [
+        str(Path.home() / "Library" / "Android" / "sdk" / "platform-tools" / "adb"),
+        "/opt/homebrew/bin/adb",
+        "/usr/local/bin/adb",
+        shutil.which("adb") or "",
+    ]
+    for c in candidates:
+        if c and Path(c).is_file() and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+class _AdbQuestMonitor:
+    """Background USB ADB monitor + Quest 3 browser launcher."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._status: dict[str, Any] = {
+            "available": False,
+            "connected": False,
+            "unauthorized": False,
+            "serial": None,
+            "state": "checking",
+            "reverse_8765": False,
+            "last_checked_ts": 0.0,
+        }
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="adb-quest-monitor", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+            self._thread = None
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._status)
+
+    def poll_once(self) -> dict[str, Any]:
+        adb = _find_adb_binary()
+        if not adb:
+            st = {
+                "available": False,
+                "connected": False,
+                "unauthorized": False,
+                "serial": None,
+                "state": "no_adb",
+                "reverse_8765": False,
+                "last_checked_ts": time.time(),
+            }
+            with self._lock:
+                self._status = st
+            return st
+        connected_serial = None
+        unauthorized = False
+        try:
+            out = subprocess.check_output([adb, "devices"], text=True, stderr=subprocess.STDOUT, timeout=1.5)
+            for line in out.splitlines()[1:]:
+                parts = line.strip().split()
+                if len(parts) >= 2:
+                    if parts[1] == "device":
+                        connected_serial = parts[0]
+                        break
+                    if parts[1] == "unauthorized":
+                        unauthorized = True
+        except Exception:
+            pass
+
+        reverse_ok = False
+        if connected_serial:
+            try:
+                rev = subprocess.check_output([adb, "reverse", "--list"], text=True, stderr=subprocess.STDOUT, timeout=1.5)
+                reverse_ok = "tcp:8765" in rev
+            except Exception:
+                pass
+
+        state = "connected" if connected_serial else ("unauthorized" if unauthorized else "disconnected")
+        st = {
+            "available": True,
+            "connected": bool(connected_serial),
+            "unauthorized": unauthorized,
+            "serial": connected_serial,
+            "state": state,
+            "reverse_8765": reverse_ok,
+            "last_checked_ts": time.time(),
+        }
+        with self._lock:
+            self._status = st
+        return st
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self.poll_once()
+            self._stop.wait(2.0)
+
+    def launch_dashboard(self, port: int = 8765) -> tuple[bool, str, dict[str, Any]]:
+        adb = _find_adb_binary()
+        if not adb:
+            return False, "未找到 adb（请安装 Android platform-tools）", self.snapshot()
+        st = self.poll_once()
+        if not st["connected"]:
+            if st["unauthorized"]:
+                return False, "Quest 3 已插线但未授权 USB 调试，请在头显内点击“允许”", st
+            return False, "未检测到有线连接的 Quest 3，请检查 USB-C 数据线", st
+        try:
+            subprocess.check_call([adb, "reverse", f"tcp:{port}", f"tcp:{port}"], timeout=3.0)
+            subprocess.check_call(
+                [
+                    adb, "shell", "am", "start",
+                    "-a", "android.intent.action.VIEW",
+                    "-d", f"http://127.0.0.1:{port}/dashboard",
+                    "com.oculus.browser",
+                ],
+                timeout=4.0,
+            )
+            st = self.poll_once()
+            return True, f"已在 Quest 3 ({st['serial']}) 打开上位机网页", st
+        except Exception as exc:
+            return False, f"推送 Quest 3 失败: {exc}", self.poll_once()
+
+
+class _ArmProcessManager:
+    """Start/stop run_rebot_vr_rs.py safely from the web dashboard."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._output: deque[str] = deque(maxlen=100)
+        self._session_dir: str | None = None
+        self._last_exit_code: int | None = None
+        self._last_error: str | None = None
+
+    def _is_running_unlocked(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            running = self._is_running_unlocked()
+            if not running and self._proc is not None:
+                self._last_exit_code = self._proc.returncode
+            return {
+                "running": running,
+                "pid": self._proc.pid if running and self._proc is not None else None,
+                "session_dir": self._session_dir,
+                "exit_code": self._last_exit_code,
+                "error": self._last_error,
+                "recent_output": list(self._output)[-12:],
+            }
+
+    def start(self) -> tuple[bool, str]:
+        with self._lock:
+            if self._is_running_unlocked():
+                return True, f"机械臂控制程序已在运行 (PID {self._proc.pid})"
+
+        CAN_READER.stop()
+        here = Path(__file__).resolve().parent
+        runner = here / "run_rebot_vr_rs.py"
+        cfg = here / "rs_mit_split_responsive.yaml"
+        if not runner.is_file() or not cfg.is_file():
+            return False, f"缺少运行脚本或配置文件: {runner}"
+
+        session_dir = _writable_session_root() / datetime.now().strftime("%Y%m%d_%H%M%S")
+        session_dir.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        existing_dyld = env.get("DYLD_LIBRARY_PATH", "")
+        env["DYLD_LIBRARY_PATH"] = "/usr/local/lib" if not existing_dyld else f"/usr/local/lib:{existing_dyld}"
+        env["PYTHONUNBUFFERED"] = "1"
+
+        cmd = [
+            sys.executable,
+            str(runner),
+            "--robot-port", "can0",
+            "--rs-zero-confirmed",
+            "--control-config", str(cfg),
+            "--csv-log", str(session_dir / "frames.csv"),
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(here),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+        except Exception as exc:
+            with self._lock:
+                self._last_error = str(exc)
+            return False, f"启动机械臂程序失败: {exc}"
+
+        with self._lock:
+            self._proc = proc
+            self._output.clear()
+            self._session_dir = str(session_dir)
+            self._last_exit_code = None
+            self._last_error = None
+
+        threading.Thread(target=self._drain_output, args=(proc,), name="arm-proc-output", daemon=True).start()
+        return True, f"已启动机械臂控制程序 (PID {proc.pid})"
+
+    def _drain_output(self, proc: subprocess.Popen[str]) -> None:
+        if proc.stdout is not None:
+            for line in proc.stdout:
+                clean = line.rstrip("\r\n")
+                with self._lock:
+                    self._output.append(clean)
+        rc = proc.wait()
+        with self._lock:
+            if self._proc is proc:
+                self._last_exit_code = rc
+
+    def stop(self) -> tuple[bool, str]:
+        with self._lock:
+            proc = self._proc
+            if proc is None or proc.poll() is not None:
+                return True, "机械臂控制程序未在运行"
+        try:
+            proc.send_signal(signal.SIGINT)
+            return True, f"已发送 Ctrl+C (SIGINT) 给 PID {proc.pid}，正在平滑回零退出"
+        except Exception as exc:
+            return False, f"停止机械臂程序失败: {exc}"
+
+
+ADB_MONITOR = _AdbQuestMonitor()
+ARM_MANAGER = _ArmProcessManager()
+
+
+def _find_session_dir_by_id(session_id: str) -> Path | None:
+    if not session_id or "/" in session_id or "\\" in session_id or ".." in session_id:
+        return None
+    for root in _candidate_session_roots():
+        cand = (root / session_id).resolve()
+        if cand.is_dir() and cand.is_relative_to(root):
+            return cand
+    return None
+
+
+def _list_log_sessions(limit: int = 40) -> list[dict[str, Any]]:
+    by_id: dict[str, Path] = {}
+    for root in _candidate_session_roots():
+        if not root.is_dir():
+            continue
+        for item in root.iterdir():
+            if item.is_dir() and item.name not in by_id:
+                by_id[item.name] = item
+    entries: list[dict[str, Any]] = []
+    for name in sorted(by_id.keys(), reverse=True)[:limit]:
+        sdir = by_id[name]
+        fault_path = sdir / "fault_report.json"
+        events_path = sdir / "events.jsonl"
+        fault_reason = None
+        if fault_path.is_file():
+            try:
+                fault_reason = json.loads(fault_path.read_text(encoding="utf-8")).get("reason")
+            except Exception:
+                fault_reason = "fault_report"
+        fault_count = 0
+        unexpected_count = 0
+        if events_path.is_file():
+            for line in events_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if '"feedback_failure"' in line:
+                    fault_count += 1
+                elif '"unexpected_motor_disabled"' in line:
+                    unexpected_count += 1
+        entries.append(
+            {
+                "id": name,
+                "path": str(sdir),
+                "has_fault_report": fault_path.is_file(),
+                "fault_reason": fault_reason,
+                "fault_count": fault_count,
+                "unexpected_disable_count": unexpected_count,
+                "has_frames": (sdir / "frames.csv").is_file(),
+                "mtime_iso": datetime.fromtimestamp(sdir.stat().st_mtime).isoformat(timespec="seconds"),
+            }
+        )
+    return entries
+
+
+def _read_session_detail(sdir: Path) -> dict[str, Any]:
+    def _load_json(p: Path) -> dict | None:
+        if not p.is_file():
+            return None
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    events: list[dict[str, Any]] = []
+    events_path = sdir / "events.jsonl"
+    if events_path.is_file():
+        for line in events_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except Exception:
+                pass
+    log_tail = []
+    log_path = sdir / "session.log"
+    if log_path.is_file():
+        log_tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-120:]
+
+    return {
+        "id": sdir.name,
+        "path": str(sdir),
+        "fault_report": _load_json(sdir / "fault_report.json"),
+        "shutdown": _load_json(sdir / "frames_shutdown.json"),
+        "events": events[-100:],
+        "session_log_tail": log_tail,
+    }
+
+
 def _current_dashboard_snapshot() -> dict[str, Any]:
     now_mono = time.monotonic()
     can_snap = CAN_READER.snapshot()
@@ -370,6 +725,8 @@ def _current_dashboard_snapshot() -> dict[str, Any]:
             "active": can_snap["active"],
             "error": can_snap["error"],
         },
+        "adb": ADB_MONITOR.snapshot(),
+        "arm_proc": ARM_MANAGER.snapshot(),
     }
 
 
@@ -408,7 +765,8 @@ def build_http_response(
 async def process_http(
     connection: ServerConnection, request: Request
 ) -> Response | None:
-    path = request.path.split("?", 1)[0]
+    path, _, query = request.path.partition("?")
+    qs = parse_qs(query)
     if path in ("/ws", "/sub", "/dashboard_ws"):
         return None
     if path in ("/", "/index.html"):
@@ -425,6 +783,14 @@ async def process_http(
             "text/html; charset=utf-8",
             DASHBOARD_HTML_PATH.read_bytes(),
         )
+    if path in ("/logs", "/logs.html"):
+        if not LOGS_HTML_PATH.is_file():
+            return build_http_response(HTTPStatus.NOT_FOUND, "text/plain", b"logs.html missing")
+        return build_http_response(
+            HTTPStatus.OK,
+            "text/html; charset=utf-8",
+            LOGS_HTML_PATH.read_bytes(),
+        )
     if path.startswith("/vendor/three/"):
         return _serve_safe_static(VENDOR_THREE_DIR, path.removeprefix("/vendor/three/"))
     if path.startswith("/urdf/RS/"):
@@ -436,6 +802,36 @@ async def process_http(
             "application/json; charset=utf-8",
             payload,
         )
+    if path == "/api/quest/launch":
+        ok, msg, adb_st = ADB_MONITOR.launch_dashboard()
+        body = json.dumps({"ok": ok, "message": msg, "adb": adb_st}, ensure_ascii=False).encode("utf-8")
+        return build_http_response(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, "application/json; charset=utf-8", body)
+    if path == "/api/arm/start":
+        ok, msg = ARM_MANAGER.start()
+        body = json.dumps({"ok": ok, "message": msg, "arm_proc": ARM_MANAGER.snapshot()}, ensure_ascii=False).encode("utf-8")
+        return build_http_response(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, "application/json; charset=utf-8", body)
+    if path == "/api/arm/stop":
+        ok, msg = ARM_MANAGER.stop()
+        body = json.dumps({"ok": ok, "message": msg, "arm_proc": ARM_MANAGER.snapshot()}, ensure_ascii=False).encode("utf-8")
+        return build_http_response(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, "application/json; charset=utf-8", body)
+    if path == "/api/logs/sessions":
+        body = json.dumps({"sessions": _list_log_sessions()}, ensure_ascii=False).encode("utf-8")
+        return build_http_response(HTTPStatus.OK, "application/json; charset=utf-8", body)
+    if path == "/api/logs/session":
+        sid = (qs.get("id") or [""])[0]
+        sdir = _find_session_dir_by_id(sid)
+        if sdir is None:
+            return build_http_response(HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", b'{"error":"not found"}')
+        body = json.dumps(_read_session_detail(sdir), ensure_ascii=False).encode("utf-8")
+        return build_http_response(HTTPStatus.OK, "application/json; charset=utf-8", body)
+    if path == "/api/logs/open":
+        sid = (qs.get("id") or [""])[0]
+        sdir = _find_session_dir_by_id(sid)
+        if sdir is None:
+            return build_http_response(HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", b'{"error":"not found"}')
+        subprocess.Popen(["open", str(sdir)])
+        body = json.dumps({"ok": True, "path": str(sdir)}, ensure_ascii=False).encode("utf-8")
+        return build_http_response(HTTPStatus.OK, "application/json; charset=utf-8", body)
     if path == "/api/can/start":
         ok, msg = CAN_READER.start()
         body = json.dumps({"ok": ok, "message": msg, "can_poll": CAN_READER.snapshot()}, ensure_ascii=False).encode("utf-8")
@@ -717,11 +1113,13 @@ async def run_server(args: argparse.Namespace) -> None:
         local_addr=("127.0.0.1", args.robot_udp_port),
     )
 
+    ADB_MONITOR.start()
     try:
         async with serve(ws_handler, args.host, args.port, process_request=process_http):
             print(
                 f"Quest 3 Teleop Server listening on http://{args.host}:{args.port}\n"
                 f"  - Web Dashboard: http://{args.host}:{args.port}/dashboard\n"
+                f"  - Logs Viewer  : http://{args.host}:{args.port}/logs\n"
                 f"  - Hand: {args.hand}, Clutch: {args.clutch} "
                 f"(press>={args.press_threshold}, release<={args.release_threshold})\n"
                 f"  - HTTP latest JSON: http://{args.host}:{args.port}/latest\n"
@@ -731,6 +1129,8 @@ async def run_server(args: argparse.Namespace) -> None:
             )
             await asyncio.Future()
     finally:
+        ARM_MANAGER.stop()
+        ADB_MONITOR.stop()
         CAN_READER.stop()
         robot_udp_transport.close()
         for sess in ik_sessions.values():
