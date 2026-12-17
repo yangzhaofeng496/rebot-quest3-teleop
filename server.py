@@ -354,6 +354,16 @@ class _RobotTelemetryProtocol(asyncio.DatagramProtocol):
         if isinstance(parsed, dict):
             ROBOT_UDP_TELEMETRY = parsed
             ROBOT_UDP_MONO = time.monotonic()
+            if (
+                parsed.get("arm_speed_scale") is not None
+                and (
+                    abs(float(parsed.get("arm_speed_scale", 1.0)) - SPEED_STATE["arm_scale"]) > 1e-3
+                    or abs(float(parsed.get("gripper_speed_scale", 1.0)) - SPEED_STATE["gripper_scale"]) > 1e-3
+                )
+                and (ROBOT_UDP_MONO - _LAST_SPEED_SYNC_MONO) >= 0.2
+            ):
+                _LAST_SPEED_SYNC_MONO = ROBOT_UDP_MONO
+                _send_speed_udp()
 
 
 def _candidate_session_roots() -> list[Path]:
@@ -828,6 +838,7 @@ ADB_MONITOR = _AdbQuestMonitor()
 ARM_MANAGER = _ArmProcessManager()
 UPDATE_MANAGER = _UpdateManager()
 SPEED_STATE: dict[str, float] = {"arm_scale": 1.0, "gripper_scale": 1.0}
+_LAST_SPEED_SYNC_MONO: float = 0.0
 _SPEED_SOCK = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
 

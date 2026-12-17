@@ -502,6 +502,7 @@
       <button class="btn sm" type="button" data-grip-preset="0.50">0.5x</button>
       <button class="btn sm" type="button" data-grip-preset="1.00">1.0x</button>
       <button class="btn sm" type="button" data-grip-preset="1.50">1.5x</button>
+      <span id="speed-sync-pill" class="pill">未同步</span>
     </div>
   </section>
 
@@ -1056,6 +1057,7 @@
     const armSpeedVal = document.getElementById('arm-speed-val');
     const gripSpeedSlider = document.getElementById('grip-speed-slider');
     const gripSpeedVal = document.getElementById('grip-speed-val');
+    const speedSyncPill = document.getElementById('speed-sync-pill');
     let speedTimer = null;
     let speedDragging = false;
 
@@ -1275,6 +1277,14 @@
         armSpeedVal.textContent = `${aS.toFixed(2)}x`;
         gripSpeedSlider.value = gS.toFixed(2);
         gripSpeedVal.textContent = `${gS.toFixed(2)}x`;
+        if (robot.connected && robot.source === 'rebot_vr_rs' && robot.arm_speed_scale != null) {
+          const rA = Number(robot.arm_speed_scale);
+          const rG = Number(robot.gripper_speed_scale ?? 1.0);
+          const synced = Math.abs(rA - aS) < 0.02 && Math.abs(rG - gS) < 0.02;
+          setPill(speedSyncPill, synced ? 'ok' : 'warn', synced ? `已生效 (${rA.toFixed(2)}x / ${rG.toFixed(2)}x)` : `同步中 (${rA.toFixed(2)}x / ${rG.toFixed(2)}x)`);
+        } else {
+          setPill(speedSyncPill, '', '待机械臂运行');
+        }
       }
 
       canActive = Boolean(canPoll.active);

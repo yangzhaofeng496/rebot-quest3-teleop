@@ -190,11 +190,14 @@ class _RuntimeSpeedScaler:
 
         self._base_mit_vel = None
         self._base_mit_acc = None
+        self._base_mit_lookahead = None
         self._base_mit_g_vel = None
         if isinstance(robot_io, MITCommandDispatcher):
             self._base_mit_vel = robot_io.velocity_limit_rad_s.copy()
             if robot_io.acceleration_limit_rad_s2 is not None:
                 self._base_mit_acc = robot_io.acceleration_limit_rad_s2.copy()
+            if robot_io.position_lookahead_s is not None:
+                self._base_mit_lookahead = robot_io.position_lookahead_s.copy()
             self._base_mit_g_vel = float(robot_io.gripper_velocity_limit_deg_s)
 
         hw_cfg = getattr(robot_io, "config", None)
@@ -241,6 +244,9 @@ class _RuntimeSpeedScaler:
                 self._robot_io.velocity_limit_rad_s = self._base_mit_vel * s
                 if self._base_mit_acc is not None:
                     self._robot_io.acceleration_limit_rad_s2 = self._base_mit_acc * s
+                if self._base_mit_lookahead is not None:
+                    look_scale = float(np.clip(np.sqrt(s), 0.6, 1.5))
+                    self._robot_io.position_lookahead_s = self._base_mit_lookahead * look_scale
 
         if gripper_scale is not None:
             gs = float(np.clip(gripper_scale, 0.25, 2.50))
