@@ -216,19 +216,18 @@ class _RuntimeSpeedScaler:
     def apply(self, arm_scale: float | None = None, gripper_scale: float | None = None) -> None:
         if arm_scale is not None:
             s = float(np.clip(arm_scale, 0.25, 2.50))
-            self.arm_scale = round(s, 3)
             cfg = self._arm.config
-            cfg.max_joint_speed_rad_s = self._base_j_speed * s
-            cfg.max_joint_acceleration_rad_s2 = self._base_j_accel * s
+            object.__setattr__(cfg, "max_joint_speed_rad_s", self._base_j_speed * s)
+            object.__setattr__(cfg, "max_joint_acceleration_rad_s2", self._base_j_accel * s)
             if self._base_w_speed is not None:
-                cfg.wrist_speed_rad_s = self._base_w_speed * s
+                object.__setattr__(cfg, "wrist_speed_rad_s", self._base_w_speed * s)
             if self._base_w_accel is not None:
-                cfg.wrist_acceleration_rad_s2 = self._base_w_accel * s
-            cfg.linear_ff_max_speed_m_s = self._base_ff_speed * s
-            cfg.linear_ff_max_acceleration_m_s2 = self._base_ff_accel * s
-            cfg.max_command_feedback_error_deg = self._base_arm_err * s
+                object.__setattr__(cfg, "wrist_acceleration_rad_s2", self._base_w_accel * s)
+            object.__setattr__(cfg, "linear_ff_max_speed_m_s", self._base_ff_speed * s)
+            object.__setattr__(cfg, "linear_ff_max_acceleration_m_s2", self._base_ff_accel * s)
+            object.__setattr__(cfg, "max_command_feedback_error_deg", self._base_arm_err * s)
             if self._base_wrist_err is not None:
-                cfg.wrist_command_feedback_error_deg = self._base_wrist_err * s
+                object.__setattr__(cfg, "wrist_command_feedback_error_deg", self._base_wrist_err * s)
 
             worker = self._arm.worker
             worker.max_speed = self._base_worker_speed * s
@@ -247,17 +246,18 @@ class _RuntimeSpeedScaler:
                 if self._base_mit_lookahead is not None:
                     look_scale = float(np.clip(np.sqrt(s), 0.6, 1.5))
                     self._robot_io.position_lookahead_s = self._base_mit_lookahead * look_scale
+            self.arm_scale = round(s, 3)
 
         if gripper_scale is not None:
             gs = float(np.clip(gripper_scale, 0.25, 2.50))
-            self.gripper_scale = round(gs, 3)
             cfg = self._arm.config
-            cfg.gripper_max_speed_deg_s = self._base_g_speed * gs
-            cfg.gripper_max_acceleration_deg_s2 = self._base_g_accel * gs
+            object.__setattr__(cfg, "gripper_max_speed_deg_s", self._base_g_speed * gs)
+            object.__setattr__(cfg, "gripper_max_acceleration_deg_s2", self._base_g_accel * gs)
             if self._base_g_err is not None:
-                cfg.gripper_command_feedback_error_deg = self._base_g_err * gs
+                object.__setattr__(cfg, "gripper_command_feedback_error_deg", self._base_g_err * gs)
             if isinstance(self._robot_io, MITCommandDispatcher) and self._base_mit_g_vel is not None:
                 self._robot_io.gripper_velocity_limit_deg_s = self._base_mit_g_vel * gs
+            self.gripper_scale = round(gs, 3)
 
         hw_cfg = getattr(self._robot_io, "config", None)
         if hw_cfg is not None and self._base_rel_target is not None:
@@ -291,8 +291,8 @@ class _RuntimeSpeedScaler:
                 None if a is None else float(a),
                 None if g is None else float(g),
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("runtime speed scaler failed: %s", exc)
 
     def close(self) -> None:
         if self._sock is not None:
