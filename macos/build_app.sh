@@ -22,7 +22,7 @@ swiftc \
 
 cp "$ROOT/macos/Info.plist" "$CONTENTS/Info.plist"
 cp "$ROOT/macos/AppIcon.icns" "$RES_DIR/AppIcon.icns"
-cp "$ROOT/server.py" "$ROOT/teleop_mapper.py" "$ROOT/rebot_ik.py" "$ROOT/run_rebot_vr_rs.py" "$ROOT/analyze_teleop_log.py" "$ROOT/rs_mit_split_responsive.yaml" "$ROOT/dashboard.html" "$ROOT/logs.html" "$ROOT/index.html" "$APP_RES/"
+cp "$ROOT/VERSION" "$ROOT/server.py" "$ROOT/teleop_mapper.py" "$ROOT/rebot_ik.py" "$ROOT/run_rebot_vr_rs.py" "$ROOT/analyze_teleop_log.py" "$ROOT/rs_mit_split_responsive.yaml" "$ROOT/dashboard.html" "$ROOT/logs.html" "$ROOT/index.html" "$APP_RES/"
 cp -R "$ROOT/vendor/three" "$APP_RES/vendor/"
 cp -R "$ROOT/vendor/reBotArm_control_py/urdf/RS" "$APP_RES/vendor/reBotArm_control_py/urdf/"
 cp -R "$ROOT/vendor/lerobot-teleoperator-rebot-vr/src" "$ROOT/vendor/lerobot-teleoperator-rebot-vr/config" "$APP_RES/vendor/lerobot-teleoperator-rebot-vr/"

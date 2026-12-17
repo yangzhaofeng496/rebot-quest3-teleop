@@ -14,12 +14,14 @@ import ctypes
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -29,6 +31,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote
+from urllib.request import Request as UrlRequest, urlopen
 
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.datastructures import Headers
@@ -586,6 +589,14 @@ class _ArmProcessManager:
             self._last_error = None
 
         threading.Thread(target=self._drain_output, args=(proc,), name="arm-proc-output", daemon=True).start()
+        time.sleep(0.35)
+        if proc.poll() is not None:
+            with self._lock:
+                tail = list(self._output)[-6:]
+                rc = proc.returncode
+                self._last_exit_code = rc
+            detail = " | ".join(tail) if tail else f"exit code {rc}"
+            return False, f"机械臂程序启动失败 (exit={rc}): {detail}"
         return True, f"已启动机械臂控制程序 (PID {proc.pid})"
 
     def _drain_output(self, proc: subprocess.Popen[str]) -> None:
@@ -611,8 +622,211 @@ class _ArmProcessManager:
             return False, f"停止机械臂程序失败: {exc}"
 
 
+GITHUB_REPO = "yangzhaofeng496/rebot-quest3-teleop"
+
+
+def _read_app_version() -> str:
+    vpath = Path(__file__).resolve().parent / "VERSION"
+    if vpath.is_file():
+        return vpath.read_text(encoding="utf-8").strip() or "1.0.1"
+    return "1.0.1"
+
+
+def _parse_semver(tag: str) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", tag or "")]
+    return tuple(nums) if nums else (0,)
+
+
+class _UpdateManager:
+    """Check GitHub Releases and download/install macOS app updates."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.current_version = _read_app_version()
+        self._state: dict[str, Any] = {
+            "current_version": self.current_version,
+            "latest_version": None,
+            "has_update": False,
+            "status": "idle",  # idle | checking | available | up_to_date | downloading | installing | restarting | error
+            "progress_pct": 0,
+            "message": "",
+            "release_url": f"https://github.com/{GITHUB_REPO}/releases",
+            "asset_name": None,
+            "asset_url": None,
+            "dmg_url": None,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._state)
+
+    def check(self) -> tuple[bool, dict[str, Any]]:
+        with self._lock:
+            self._state["status"] = "checking"
+            self._state["message"] = "正在检查 GitHub 最新版本..."
+        api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+        try:
+            req = UrlRequest(api_url, headers={"User-Agent": "ReBot-Teleop", "Accept": "application/vnd.github+json"})
+            with urlopen(req, timeout=6.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            with self._lock:
+                self._state["status"] = "error"
+                self._state["message"] = f"检查更新失败: {exc}"
+                return False, dict(self._state)
+
+        tag = str(data.get("tag_name") or "").strip()
+        latest = tag.lstrip("vV")
+        has_update = _parse_semver(latest) > _parse_semver(self.current_version)
+        zip_asset = None
+        dmg_asset = None
+        for asset in data.get("assets") or []:
+            name = str(asset.get("name") or "")
+            if name.endswith(".zip"):
+                zip_asset = asset
+            elif name.endswith(".dmg"):
+                dmg_asset = asset
+        chosen = zip_asset or dmg_asset
+        with self._lock:
+            self._state.update(
+                {
+                    "latest_version": latest or tag,
+                    "has_update": has_update,
+                    "status": "available" if has_update else "up_to_date",
+                    "progress_pct": 0,
+                    "message": (
+                        f"发现新版本 v{latest}（当前 v{self.current_version}）"
+                        if has_update
+                        else f"已是最新版本 (v{self.current_version})"
+                    ),
+                    "release_url": data.get("html_url") or self._state["release_url"],
+                    "asset_name": None if chosen is None else chosen.get("name"),
+                    "asset_url": None if chosen is None else chosen.get("browser_download_url"),
+                    "dmg_url": None if dmg_asset is None else dmg_asset.get("browser_download_url"),
+                }
+            )
+            return True, dict(self._state)
+
+    def _resolve_target_app(self) -> Path:
+        here = Path(__file__).resolve()
+        for parent in here.parents:
+            if parent.suffix == ".app":
+                return parent
+        apps_sys = Path("/Applications/ReBot Teleop.app")
+        if apps_sys.exists() and os.access(apps_sys.parent, os.W_OK):
+            return apps_sys
+        user_apps = Path.home() / "Applications" / "ReBot Teleop.app"
+        user_apps.parent.mkdir(parents=True, exist_ok=True)
+        return user_apps
+
+    def start_install(self) -> tuple[bool, dict[str, Any]]:
+        with self._lock:
+            if self._state["status"] in ("downloading", "installing", "restarting"):
+                return True, dict(self._state)
+            asset_url = self._state.get("asset_url")
+            asset_name = self._state.get("asset_name") or ""
+        if not asset_url:
+            ok, st = self.check()
+            if not ok:
+                return False, st
+            asset_url = st.get("asset_url")
+            asset_name = st.get("asset_name") or ""
+        if not asset_url:
+            with self._lock:
+                self._state["status"] = "error"
+                self._state["message"] = "最新 Release 中未找到可安装的 macOS 软件包"
+                return False, dict(self._state)
+
+        with self._lock:
+            self._state["status"] = "downloading"
+            self._state["progress_pct"] = 0
+            self._state["message"] = f"正在下载 {asset_name}..."
+        threading.Thread(
+            target=self._download_and_install,
+            args=(asset_url, asset_name),
+            name="rebot-updater",
+            daemon=True,
+        ).start()
+        return True, self.snapshot()
+
+    def _download_and_install(self, asset_url: str, asset_name: str) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="rebot_update_"))
+        pkg_path = tmp_dir / asset_name
+        try:
+            req = UrlRequest(asset_url, headers={"User-Agent": "ReBot-Teleop"})
+            with urlopen(req, timeout=60.0) as resp, pkg_path.open("wb") as out:
+                total = int(resp.headers.get("Content-Length") or 0)
+                done = 0
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    done += len(chunk)
+                    if total > 0:
+                        pct = min(80, int(done * 80 / total))
+                        with self._lock:
+                            self._state["progress_pct"] = pct
+
+            with self._lock:
+                self._state["status"] = "installing"
+                self._state["progress_pct"] = 85
+                self._state["message"] = "正在解压并安装新版本..."
+
+            extracted = tmp_dir / "extracted"
+            extracted.mkdir(parents=True, exist_ok=True)
+            if asset_name.endswith(".zip"):
+                subprocess.check_call(["ditto", "-x", "-k", str(pkg_path), str(extracted)])
+                new_app = next(extracted.rglob("ReBot Teleop.app"), None)
+            elif asset_name.endswith(".dmg"):
+                mnt = tmp_dir / "mnt"
+                mnt.mkdir(parents=True, exist_ok=True)
+                subprocess.check_call(["hdiutil", "attach", str(pkg_path), "-mountpoint", str(mnt), "-nobrowse", "-quiet"])
+                try:
+                    src_app = next(mnt.glob("*.app"), None)
+                    if src_app is None:
+                        raise RuntimeError("DMG 内未找到 .app")
+                    new_app = extracted / src_app.name
+                    shutil.copytree(src_app, new_app, symlinks=True)
+                finally:
+                    subprocess.run(["hdiutil", "detach", str(mnt), "-quiet"], check=False)
+            else:
+                raise RuntimeError(f"不支持的安装包格式: {asset_name}")
+
+            if new_app is None or not new_app.is_dir():
+                raise RuntimeError("安装包内未找到 ReBot Teleop.app")
+
+            target_app = self._resolve_target_app()
+            if target_app.exists():
+                shutil.rmtree(target_app)
+            shutil.copytree(new_app, target_app, symlinks=True)
+            subprocess.run(["xattr", "-dr", "com.apple.quarantine", str(target_app)], check=False)
+
+            here = Path(__file__).resolve().parent
+            if (here / ".git").is_dir():
+                subprocess.run(["git", "-C", str(here), "pull", "--ff-only"], check=False)
+
+            with self._lock:
+                self._state["status"] = "restarting"
+                self._state["progress_pct"] = 100
+                self._state["message"] = f"已安装到 {target_app}，正在重启应用..."
+
+            ARM_MANAGER.stop()
+            subprocess.Popen(
+                ["/bin/sh", "-c", f'sleep 1.2 && open -n "{target_app}"'],
+                start_new_session=True,
+            )
+            time.sleep(0.8)
+            os.kill(os.getpid(), signal.SIGTERM)
+        except Exception as exc:
+            with self._lock:
+                self._state["status"] = "error"
+                self._state["message"] = f"更新安装失败: {exc}"
+
+
 ADB_MONITOR = _AdbQuestMonitor()
 ARM_MANAGER = _ArmProcessManager()
+UPDATE_MANAGER = _UpdateManager()
 
 
 def _find_session_dir_by_id(session_id: str) -> Path | None:
@@ -719,6 +933,7 @@ def _current_dashboard_snapshot() -> dict[str, Any]:
         }
     return {
         "ts": time.time(),
+        "version": UPDATE_MANAGER.current_version,
         "robot": robot,
         "vr": LATEST_TELEOP.get("hands") or {},
         "can_poll": {
@@ -727,6 +942,7 @@ def _current_dashboard_snapshot() -> dict[str, Any]:
         },
         "adb": ADB_MONITOR.snapshot(),
         "arm_proc": ARM_MANAGER.snapshot(),
+        "update": UPDATE_MANAGER.snapshot(),
     }
 
 
@@ -802,6 +1018,17 @@ async def process_http(
             "application/json; charset=utf-8",
             payload,
         )
+    if path == "/api/version":
+        body = json.dumps(UPDATE_MANAGER.snapshot(), ensure_ascii=False).encode("utf-8")
+        return build_http_response(HTTPStatus.OK, "application/json; charset=utf-8", body)
+    if path == "/api/update/check":
+        ok, st = UPDATE_MANAGER.check()
+        body = json.dumps({"ok": ok, **st}, ensure_ascii=False).encode("utf-8")
+        return build_http_response(HTTPStatus.OK if ok else HTTPStatus.BAD_GATEWAY, "application/json; charset=utf-8", body)
+    if path == "/api/update/install":
+        ok, st = UPDATE_MANAGER.start_install()
+        body = json.dumps({"ok": ok, **st}, ensure_ascii=False).encode("utf-8")
+        return build_http_response(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, "application/json; charset=utf-8", body)
     if path == "/api/quest/launch":
         ok, msg, adb_st = ADB_MONITOR.launch_dashboard()
         body = json.dumps({"ok": ok, "message": msg, "adb": adb_st}, ensure_ascii=False).encode("utf-8")

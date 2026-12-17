@@ -428,6 +428,7 @@
       <span id="vr-pill" class="pill"><span class="dot"></span>VR 手柄：未连接</span>
       <span id="adb-pill" class="pill"><span class="dot"></span>Quest 3 有线：检测中</span>
       <span id="xr-pill" class="pill"><span class="dot"></span>WebXR：检测中</span>
+      <span id="ver-pill" class="pill">v--</span>
       <span id="hz-pill" class="pill">-- Hz</span>
     </div>
 
@@ -439,6 +440,8 @@
       <button id="btn-stop" class="btn danger" type="button" style="display:none">退出 XR</button>
       <button id="btn-can-toggle" class="btn" type="button">连接 CAN 直读电机</button>
       <a class="btn" href="/logs">日志排查</a>
+      <button id="btn-check-update" class="btn" type="button">检查更新</button>
+      <button id="btn-update" class="btn primary" type="button" style="display:none">Update</button>
       <a class="btn" href="/" target="_blank" rel="noopener">简洁采集页</a>
     </div>
   </header>
@@ -961,10 +964,13 @@
     const torquePill = document.getElementById('torque-pill');
     const vrPill = document.getElementById('vr-pill');
     const adbPill = document.getElementById('adb-pill');
+    const verPill = document.getElementById('ver-pill');
     const hzPill = document.getElementById('hz-pill');
     const btnArmToggle = document.getElementById('btn-arm-toggle');
     const btnQuestLaunch = document.getElementById('btn-quest-launch');
     const btnCanToggle = document.getElementById('btn-can-toggle');
+    const btnCheckUpdate = document.getElementById('btn-check-update');
+    const btnUpdate = document.getElementById('btn-update');
     const errBanner = document.getElementById('err-banner');
     const vrStateBadge = document.getElementById('vr-state-badge');
     const vrHintLine = document.getElementById('vr-hint-line');
@@ -984,6 +990,7 @@
 
     let canActive = false;
     let armProcRunning = false;
+    let prevArmExitShown = null;
     let prevVrActive = false;
     let latestSnapshot = null;
 
@@ -992,33 +999,46 @@
       el.innerHTML = `<span class="dot"></span>${text}`;
     }
 
+    async function callApi(url, method = 'POST') {
+      const res = await fetch(url, { method });
+      const raw = await res.text();
+      let data = {};
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        data = { message: raw || `HTTP ${res.status}` };
+      }
+      if (!res.ok) {
+        if (res.status === 404) {
+          throw new Error(`接口 ${url} 返回 404（当前运行的是旧版后台服务，请重启软件/server.py）`);
+        }
+        throw new Error(data.message || `HTTP ${res.status}`);
+      }
+      return data;
+    }
+
     btnArmToggle.addEventListener('click', async () => {
       const endpoint = armProcRunning ? '/api/arm/stop' : '/api/arm/start';
+      const oldLabel = btnArmToggle.textContent;
+      btnArmToggle.disabled = true;
+      btnArmToggle.textContent = armProcRunning ? '正在停止...' : '正在启动...';
       try {
-        const res = await fetch(endpoint, { method: 'POST' });
-        const data = await res.json();
-        if (!res.ok && data.message) {
-          errBanner.textContent = data.message;
-          errBanner.classList.add('show');
-        } else {
-          errBanner.classList.remove('show');
-        }
+        prevArmExitShown = null;
+        await callApi(endpoint, 'POST');
+        errBanner.classList.remove('show');
       } catch (err) {
         errBanner.textContent = `机械臂程序操作失败: ${err.message}`;
         errBanner.classList.add('show');
+      } finally {
+        btnArmToggle.disabled = false;
+        if (btnArmToggle.textContent.startsWith('正在')) btnArmToggle.textContent = oldLabel;
       }
     });
 
     btnQuestLaunch.addEventListener('click', async () => {
       try {
-        const res = await fetch('/api/quest/launch', { method: 'POST' });
-        const data = await res.json();
-        if (!res.ok && data.message) {
-          errBanner.textContent = data.message;
-          errBanner.classList.add('show');
-        } else {
-          errBanner.classList.remove('show');
-        }
+        await callApi('/api/quest/launch', 'POST');
+        errBanner.classList.remove('show');
       } catch (err) {
         errBanner.textContent = `启动 Quest 3 失败: ${err.message}`;
         errBanner.classList.add('show');
@@ -1028,19 +1048,47 @@
     btnCanToggle.addEventListener('click', async () => {
       const endpoint = canActive ? '/api/can/stop' : '/api/can/start';
       try {
-        const res = await fetch(endpoint);
-        const data = await res.json();
-        if (!res.ok && data.message) {
-          errBanner.textContent = data.message;
-          errBanner.classList.add('show');
-        } else {
-          errBanner.classList.remove('show');
-        }
+        await callApi(endpoint, 'GET');
+        errBanner.classList.remove('show');
       } catch (err) {
         errBanner.textContent = `CAN 切换请求失败: ${err.message}`;
         errBanner.classList.add('show');
       }
     });
+
+    async function runUpdateCheck() {
+      btnCheckUpdate.disabled = true;
+      btnCheckUpdate.textContent = '检查中...';
+      try {
+        const d = await callApi('/api/update/check', 'POST');
+        if (d.status === 'error') {
+          errBanner.textContent = d.message || '检查更新失败';
+          errBanner.classList.add('show');
+        } else {
+          errBanner.classList.remove('show');
+        }
+      } catch (err) {
+        errBanner.textContent = `检查更新失败: ${err.message}`;
+        errBanner.classList.add('show');
+      } finally {
+        btnCheckUpdate.disabled = false;
+        btnCheckUpdate.textContent = '检查更新';
+      }
+    }
+
+    btnCheckUpdate.addEventListener('click', runUpdateCheck);
+    btnUpdate.addEventListener('click', async () => {
+      btnUpdate.disabled = true;
+      try {
+        await callApi('/api/update/install', 'POST');
+        errBanner.classList.remove('show');
+      } catch (err) {
+        errBanner.textContent = `下载/安装更新失败: ${err.message}`;
+        errBanner.classList.add('show');
+        btnUpdate.disabled = false;
+      }
+    });
+    setTimeout(() => { runUpdateCheck().catch(() => {}); }, 1800);
 
     function handleSnapshot(snap) {
       latestSnapshot = snap;
@@ -1048,9 +1096,44 @@
       const canPoll = snap.can_poll || {};
       const adb = snap.adb || {};
       const armProc = snap.arm_proc || {};
+      const upd = snap.update || {};
+      const ver = snap.version || upd.current_version;
+
+      if (ver) {
+        if (upd.has_update && upd.latest_version) {
+          verPill.className = 'pill warn';
+          verPill.textContent = `v${ver} → v${upd.latest_version}`;
+        } else {
+          verPill.className = 'pill ok';
+          verPill.textContent = `v${ver}`;
+        }
+      }
+      if (upd.status === 'downloading' || upd.status === 'installing' || upd.status === 'restarting') {
+        btnUpdate.style.display = 'inline-flex';
+        btnUpdate.disabled = true;
+        btnUpdate.textContent = upd.status === 'downloading'
+          ? `下载更新 ${upd.progress_pct || 0}%`
+          : (upd.status === 'installing' ? '正在安装...' : '正在重启...');
+      } else if (upd.has_update) {
+        btnUpdate.style.display = 'inline-flex';
+        btnUpdate.disabled = false;
+        btnUpdate.textContent = `Update v${upd.latest_version}`;
+      } else {
+        btnUpdate.style.display = 'none';
+      }
+
       armProcRunning = Boolean(armProc.running);
       btnArmToggle.textContent = armProcRunning ? `停止机械臂 (PID ${armProc.pid})` : '启动机械臂程序';
       btnArmToggle.className = armProcRunning ? 'btn danger' : 'btn primary';
+      if (!armProcRunning && armProc.exit_code !== null && armProc.exit_code !== undefined && armProc.exit_code !== 0) {
+        const tail = (armProc.recent_output || []).slice(-4).join(' | ');
+        const sig = `${armProc.exit_code}:${tail}`;
+        if (prevArmExitShown !== sig) {
+          prevArmExitShown = sig;
+          errBanner.textContent = `机械臂程序异常退出 (code=${armProc.exit_code}): ${tail || '请到“日志排查”查看详情'}`;
+          errBanner.classList.add('show');
+        }
+      }
 
       if (adb.connected) {
         setPill(adbPill, 'ok', `Quest 3 有线：已连接 (${adb.serial})`);
