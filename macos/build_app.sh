@@ -31,5 +31,20 @@ codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
 rm -f "$DIST/ReBot-Teleop-macOS.zip"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$DIST/ReBot-Teleop-macOS.zip"
 
+DMG_PATH="$DIST/ReBot-Teleop-macOS-AppleSilicon-arm64.dmg"
+DMG_STAGE="$DIST/dmg_stage"
+rm -rf "$DMG_STAGE" "$DMG_PATH"
+mkdir -p "$DMG_STAGE"
+cp -R "$APP" "$DMG_STAGE/"
+ln -s /Applications "$DMG_STAGE/Applications"
+hdiutil create \
+  -volname "ReBot Teleop (Apple Silicon)" \
+  -srcfolder "$DMG_STAGE" \
+  -ov \
+  -format UDZO \
+  "$DMG_PATH"
+rm -rf "$DMG_STAGE"
+
 echo "Built: $APP"
-echo "Packaged: $DIST/ReBot-Teleop-macOS.zip"
+echo "Packaged ZIP: $DIST/ReBot-Teleop-macOS.zip"
+echo "Packaged DMG (Apple Silicon arm64): $DMG_PATH"

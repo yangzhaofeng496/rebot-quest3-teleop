@@ -52,8 +52,8 @@ DYLD_LIBRARY_PATH=/usr/local/lib .venv/bin/python run_rebot_vr_rs.py \
 
 ---
 
-## 手动构建 Mac 软件
+## 手动构建 Mac 软件（Apple Silicon 苹果芯片）
 ```bash
 bash macos/build_app.sh
 ```
-输出位于 `dist/ReBot Teleop.app` 与 `dist/ReBot-Teleop-macOS.zip`。
+输出位于 `dist/ReBot Teleop.app`、`dist/ReBot-Teleop-macOS-AppleSilicon-arm64.dmg` 与 `dist/ReBot-Teleop-macOS.zip`。
