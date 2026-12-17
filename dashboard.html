@@ -404,6 +404,43 @@
       color: #fecaca;
     }
     .banner-err.show { display: block; }
+    .speed-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 14px;
+      padding: 8px 14px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      backdrop-filter: blur(10px);
+    }
+    .speed-ctrl {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 1;
+      min-width: 280px;
+    }
+    .speed-ctrl label {
+      font-size: 12.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      color: var(--text);
+    }
+    .speed-ctrl input[type="range"] {
+      flex: 1;
+      min-width: 110px;
+      accent-color: var(--blue);
+    }
+    .speed-val {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--blue);
+      min-width: 48px;
+      text-align: right;
+    }
   </style>
 </head>
 <body>
@@ -447,6 +484,26 @@
   </header>
 
   <div id="err-banner" class="banner-err"></div>
+
+  <section class="speed-bar" aria-label="实时跟随速度调节">
+    <div class="speed-ctrl">
+      <label for="arm-speed-slider">1-6 轴跟随速度</label>
+      <input id="arm-speed-slider" type="range" min="0.30" max="2.00" step="0.05" value="1.00" />
+      <span id="arm-speed-val" class="speed-val">1.00x</span>
+      <button class="btn sm" type="button" data-arm-preset="0.50">0.5x</button>
+      <button class="btn sm" type="button" data-arm-preset="0.70">0.7x</button>
+      <button class="btn sm" type="button" data-arm-preset="1.00">1.0x</button>
+      <button class="btn sm" type="button" data-arm-preset="1.30">1.3x</button>
+    </div>
+    <div class="speed-ctrl">
+      <label for="grip-speed-slider">夹爪 (J7) 跟随速度</label>
+      <input id="grip-speed-slider" type="range" min="0.30" max="2.00" step="0.05" value="1.00" />
+      <span id="grip-speed-val" class="speed-val">1.00x</span>
+      <button class="btn sm" type="button" data-grip-preset="0.50">0.5x</button>
+      <button class="btn sm" type="button" data-grip-preset="1.00">1.0x</button>
+      <button class="btn sm" type="button" data-grip-preset="1.50">1.5x</button>
+    </div>
+  </section>
 
   <main class="grid">
     <!-- 左框：机械臂实时 URDF 模型 -->
@@ -990,9 +1047,50 @@
 
     let canActive = false;
     let armProcRunning = false;
+    let questLaunched = false;
     let prevArmExitShown = null;
     let prevVrActive = false;
     let latestSnapshot = null;
+
+    const armSpeedSlider = document.getElementById('arm-speed-slider');
+    const armSpeedVal = document.getElementById('arm-speed-val');
+    const gripSpeedSlider = document.getElementById('grip-speed-slider');
+    const gripSpeedVal = document.getElementById('grip-speed-val');
+    let speedTimer = null;
+    let speedDragging = false;
+
+    function pushSpeedUpdate(armVal, gripVal) {
+      armSpeedVal.textContent = `${Number(armVal).toFixed(2)}x`;
+      gripSpeedVal.textContent = `${Number(gripVal).toFixed(2)}x`;
+      clearTimeout(speedTimer);
+      speedTimer = setTimeout(async () => {
+        try {
+          await callApi(`/api/speed/set?arm_scale=${Number(armVal).toFixed(2)}&gripper_scale=${Number(gripVal).toFixed(2)}`);
+          errBanner.classList.remove('show');
+        } catch (err) {
+          errBanner.textContent = `速度调节失败: ${err.message}`;
+          errBanner.classList.add('show');
+        }
+      }, 60);
+    }
+
+    armSpeedSlider.addEventListener('pointerdown', () => { speedDragging = true; });
+    gripSpeedSlider.addEventListener('pointerdown', () => { speedDragging = true; });
+    window.addEventListener('pointerup', () => { speedDragging = false; });
+    armSpeedSlider.addEventListener('input', () => pushSpeedUpdate(armSpeedSlider.value, gripSpeedSlider.value));
+    gripSpeedSlider.addEventListener('input', () => pushSpeedUpdate(armSpeedSlider.value, gripSpeedSlider.value));
+    document.querySelectorAll('[data-arm-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        armSpeedSlider.value = btn.dataset.armPreset;
+        pushSpeedUpdate(armSpeedSlider.value, gripSpeedSlider.value);
+      });
+    });
+    document.querySelectorAll('[data-grip-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        gripSpeedSlider.value = btn.dataset.gripPreset;
+        pushSpeedUpdate(armSpeedSlider.value, gripSpeedSlider.value);
+      });
+    });
 
     function setPill(el, cls, text) {
       el.className = `pill ${cls}`.trim();
@@ -1036,12 +1134,18 @@
     });
 
     btnQuestLaunch.addEventListener('click', async () => {
+      btnQuestLaunch.disabled = true;
+      btnQuestLaunch.textContent = '正在启动 Quest 3...';
       try {
         await callApi('/api/quest/launch');
+        questLaunched = true;
         errBanner.classList.remove('show');
       } catch (err) {
+        questLaunched = false;
         errBanner.textContent = `启动 Quest 3 失败: ${err.message}`;
         errBanner.classList.add('show');
+      } finally {
+        btnQuestLaunch.disabled = false;
       }
     });
 
@@ -1135,18 +1239,42 @@
         }
       }
 
+      const vrLive = Boolean((snap.vr || {}).right && (snap.vr.right.state === 'idle' || snap.vr.right.state === 'active'));
       if (adb.connected) {
         setPill(adbPill, 'ok', `Quest 3 有线：已连接 (${adb.serial})`);
         btnQuestLaunch.disabled = false;
+        if (vrLive || questLaunched) {
+          btnQuestLaunch.textContent = vrLive ? 'Quest 3 运行中 (重推)' : 'Quest 3 已启动 (重推)';
+          btnQuestLaunch.className = 'btn primary';
+        } else {
+          btnQuestLaunch.textContent = '启动 Quest 3 程序';
+          btnQuestLaunch.className = 'btn xr';
+        }
       } else if (adb.unauthorized) {
         setPill(adbPill, 'warn', 'Quest 3 有线：未授权调试');
         btnQuestLaunch.disabled = false;
+        btnQuestLaunch.textContent = '启动 Quest 3 程序';
+        btnQuestLaunch.className = 'btn xr';
       } else if (adb.available === false) {
         setPill(adbPill, '', 'Quest 3 有线：未装 ADB');
         btnQuestLaunch.disabled = true;
+        btnQuestLaunch.textContent = '启动 Quest 3 程序';
+        btnQuestLaunch.className = 'btn xr';
       } else {
         setPill(adbPill, '', 'Quest 3 有线：未连接');
         btnQuestLaunch.disabled = true;
+        questLaunched = false;
+        btnQuestLaunch.textContent = '启动 Quest 3 程序';
+        btnQuestLaunch.className = 'btn xr';
+      }
+
+      if (!speedDragging && snap.speed) {
+        const aS = Number(snap.speed.arm_scale ?? 1.0);
+        const gS = Number(snap.speed.gripper_scale ?? 1.0);
+        armSpeedSlider.value = aS.toFixed(2);
+        armSpeedVal.textContent = `${aS.toFixed(2)}x`;
+        gripSpeedSlider.value = gS.toFixed(2);
+        gripSpeedVal.textContent = `${gS.toFixed(2)}x`;
       }
 
       canActive = Boolean(canPoll.active);

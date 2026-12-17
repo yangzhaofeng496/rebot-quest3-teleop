@@ -827,6 +827,25 @@ class _UpdateManager:
 ADB_MONITOR = _AdbQuestMonitor()
 ARM_MANAGER = _ArmProcessManager()
 UPDATE_MANAGER = _UpdateManager()
+SPEED_STATE: dict[str, float] = {"arm_scale": 1.0, "gripper_scale": 1.0}
+_SPEED_SOCK = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+
+def _send_speed_udp() -> None:
+    try:
+        payload = json.dumps(SPEED_STATE).encode("utf-8")
+        _SPEED_SOCK.sendto(payload, ("127.0.0.1", 8768))
+    except OSError:
+        pass
+
+
+def _update_speed_state(arm_scale: float | None, gripper_scale: float | None) -> dict[str, float]:
+    if arm_scale is not None:
+        SPEED_STATE["arm_scale"] = round(max(0.25, min(2.50, float(arm_scale))), 2)
+    if gripper_scale is not None:
+        SPEED_STATE["gripper_scale"] = round(max(0.25, min(2.50, float(gripper_scale))), 2)
+    _send_speed_udp()
+    return dict(SPEED_STATE)
 
 
 def _find_session_dir_by_id(session_id: str) -> Path | None:
@@ -943,6 +962,7 @@ def _current_dashboard_snapshot() -> dict[str, Any]:
         "adb": ADB_MONITOR.snapshot(),
         "arm_proc": ARM_MANAGER.snapshot(),
         "update": UPDATE_MANAGER.snapshot(),
+        "speed": dict(SPEED_STATE),
     }
 
 
@@ -1035,8 +1055,23 @@ async def process_http(
         return build_http_response(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, "application/json; charset=utf-8", body)
     if path == "/api/arm/start":
         ok, msg = ARM_MANAGER.start()
+        if ok:
+            _send_speed_udp()
         body = json.dumps({"ok": ok, "message": msg, "arm_proc": ARM_MANAGER.snapshot()}, ensure_ascii=False).encode("utf-8")
         return build_http_response(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, "application/json; charset=utf-8", body)
+    if path == "/api/speed/set":
+        try:
+            a_raw = (qs.get("arm_scale") or [None])[0]
+            g_raw = (qs.get("gripper_scale") or [None])[0]
+            st = _update_speed_state(
+                None if a_raw is None else float(a_raw),
+                None if g_raw is None else float(g_raw),
+            )
+            body = json.dumps({"ok": True, "speed": st}, ensure_ascii=False).encode("utf-8")
+            return build_http_response(HTTPStatus.OK, "application/json; charset=utf-8", body)
+        except Exception as exc:
+            body = json.dumps({"ok": False, "message": f"速度参数无效: {exc}"}, ensure_ascii=False).encode("utf-8")
+            return build_http_response(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", body)
     if path == "/api/arm/stop":
         ok, msg = ARM_MANAGER.stop()
         body = json.dumps({"ok": ok, "message": msg, "arm_proc": ARM_MANAGER.snapshot()}, ensure_ascii=False).encode("utf-8")

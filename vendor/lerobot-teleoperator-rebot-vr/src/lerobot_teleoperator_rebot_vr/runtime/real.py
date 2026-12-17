@@ -151,6 +151,152 @@ class _RobotTelemetryPublisher:
             self._sock = None
 
 
+class _RuntimeSpeedScaler:
+    """Non-blocking UDP receiver for live 1-6 arm and gripper speed scaling."""
+
+    def __init__(
+        self,
+        arm_controller: FullBodyQPIKController,
+        robot_io,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8768,
+    ) -> None:
+        self._arm = arm_controller
+        self._robot_io = robot_io
+        self.arm_scale = 1.0
+        self.gripper_scale = 1.0
+        self._sock: socket.socket | None = None
+
+        cfg = arm_controller.config
+        self._base_j_speed = float(cfg.max_joint_speed_rad_s)
+        self._base_j_accel = float(cfg.max_joint_acceleration_rad_s2)
+        self._base_w_speed = None if cfg.wrist_speed_rad_s is None else float(cfg.wrist_speed_rad_s)
+        self._base_w_accel = None if cfg.wrist_acceleration_rad_s2 is None else float(cfg.wrist_acceleration_rad_s2)
+        self._base_ff_speed = float(cfg.linear_ff_max_speed_m_s)
+        self._base_ff_accel = float(cfg.linear_ff_max_acceleration_m_s2)
+        self._base_arm_err = float(cfg.max_command_feedback_error_deg)
+        self._base_wrist_err = None if cfg.wrist_command_feedback_error_deg is None else float(cfg.wrist_command_feedback_error_deg)
+        self._base_g_speed = float(cfg.gripper_max_speed_deg_s)
+        self._base_g_accel = float(cfg.gripper_max_acceleration_deg_s2)
+        self._base_g_err = None if cfg.gripper_command_feedback_error_deg is None else float(cfg.gripper_command_feedback_error_deg)
+
+        worker = arm_controller.worker
+        self._base_worker_speed = worker.max_speed.copy()
+        self._base_worker_accel = worker.max_acceleration.copy()
+        solver = getattr(worker, "solver", None)
+        self._base_pos_gain = None if solver is None else float(getattr(solver, "position_gain", 0.0))
+        self._base_ori_gain = None if solver is None else float(getattr(solver, "orientation_gain", 0.0))
+
+        self._base_mit_vel = None
+        self._base_mit_acc = None
+        self._base_mit_g_vel = None
+        if isinstance(robot_io, MITCommandDispatcher):
+            self._base_mit_vel = robot_io.velocity_limit_rad_s.copy()
+            if robot_io.acceleration_limit_rad_s2 is not None:
+                self._base_mit_acc = robot_io.acceleration_limit_rad_s2.copy()
+            self._base_mit_g_vel = float(robot_io.gripper_velocity_limit_deg_s)
+
+        hw_cfg = getattr(robot_io, "config", None)
+        raw_rel = getattr(hw_cfg, "max_relative_target", None)
+        self._base_rel_target = dict(raw_rel) if isinstance(raw_rel, dict) else raw_rel
+
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, int(port)))
+            sock.setblocking(False)
+            self._sock = sock
+        except OSError:
+            self._sock = None
+
+    def apply(self, arm_scale: float | None = None, gripper_scale: float | None = None) -> None:
+        if arm_scale is not None:
+            s = float(np.clip(arm_scale, 0.25, 2.50))
+            self.arm_scale = round(s, 3)
+            cfg = self._arm.config
+            cfg.max_joint_speed_rad_s = self._base_j_speed * s
+            cfg.max_joint_acceleration_rad_s2 = self._base_j_accel * s
+            if self._base_w_speed is not None:
+                cfg.wrist_speed_rad_s = self._base_w_speed * s
+            if self._base_w_accel is not None:
+                cfg.wrist_acceleration_rad_s2 = self._base_w_accel * s
+            cfg.linear_ff_max_speed_m_s = self._base_ff_speed * s
+            cfg.linear_ff_max_acceleration_m_s2 = self._base_ff_accel * s
+            cfg.max_command_feedback_error_deg = self._base_arm_err * s
+            if self._base_wrist_err is not None:
+                cfg.wrist_command_feedback_error_deg = self._base_wrist_err * s
+
+            worker = self._arm.worker
+            worker.max_speed = self._base_worker_speed * s
+            worker.max_acceleration = self._base_worker_accel * s
+            solver = getattr(worker, "solver", None)
+            if solver is not None:
+                if self._base_pos_gain is not None:
+                    solver.position_gain = self._base_pos_gain * s
+                if self._base_ori_gain is not None:
+                    solver.orientation_gain = self._base_ori_gain * s
+
+            if isinstance(self._robot_io, MITCommandDispatcher):
+                self._robot_io.velocity_limit_rad_s = self._base_mit_vel * s
+                if self._base_mit_acc is not None:
+                    self._robot_io.acceleration_limit_rad_s2 = self._base_mit_acc * s
+
+        if gripper_scale is not None:
+            gs = float(np.clip(gripper_scale, 0.25, 2.50))
+            self.gripper_scale = round(gs, 3)
+            cfg = self._arm.config
+            cfg.gripper_max_speed_deg_s = self._base_g_speed * gs
+            cfg.gripper_max_acceleration_deg_s2 = self._base_g_accel * gs
+            if self._base_g_err is not None:
+                cfg.gripper_command_feedback_error_deg = self._base_g_err * gs
+            if isinstance(self._robot_io, MITCommandDispatcher) and self._base_mit_g_vel is not None:
+                self._robot_io.gripper_velocity_limit_deg_s = self._base_mit_g_vel * gs
+
+        hw_cfg = getattr(self._robot_io, "config", None)
+        if hw_cfg is not None and self._base_rel_target is not None:
+            if isinstance(self._base_rel_target, dict):
+                updated = {}
+                for k, v in self._base_rel_target.items():
+                    updated[k] = float(v) * (self.gripper_scale if k == "gripper" else self.arm_scale)
+                hw_cfg.max_relative_target = updated
+            elif isinstance(self._base_rel_target, (int, float)):
+                hw_cfg.max_relative_target = float(self._base_rel_target) * self.arm_scale
+
+    def poll(self) -> None:
+        if self._sock is None:
+            return
+        latest = None
+        while True:
+            try:
+                data, _ = self._sock.recvfrom(4096)
+                latest = data
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+        if latest is None:
+            return
+        try:
+            msg = json.loads(latest.decode("utf-8"))
+            a = msg.get("arm_scale")
+            g = msg.get("gripper_scale")
+            self.apply(
+                None if a is None else float(a),
+                None if g is None else float(g),
+            )
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+
 def _can_disable_at_zero(
     observation: dict[str, float],
     tolerance_deg: float,
@@ -492,6 +638,7 @@ def _run_arm(args, *, session=None, arm_id=None, observer=None) -> None:
     b_toggle = _SecondaryDoubleClickTracker()
     next_disabled_status_s = 0.0
     telemetry_pub = _RobotTelemetryPublisher()
+    speed_scaler = _RuntimeSpeedScaler(arm_controller, robot_io)
     print("Exit torque policy: " + ("disable motors; support the arm before exit."
           if args.disable_torque_on_disconnect else
           "retain motor torque; support the arm before explicitly disabling power."))
@@ -623,6 +770,7 @@ def _run_arm(args, *, session=None, arm_id=None, observer=None) -> None:
         mit_velocity_max_age_s = max(3.0 / args.fps, 0.03)
         previous_command_send_finished_ns: int | None = None
         while not stop and (session is None or not session.should_stop()):
+            speed_scaler.poll()
             loop_started_ns = time.monotonic_ns()
             loop_started_s = time.monotonic()
             if args.duration and loop_started_s - started_s >= args.duration:
@@ -932,6 +1080,8 @@ def _run_arm(args, *, session=None, arm_id=None, observer=None) -> None:
                     "ctrl_pos_m": _json_vec(status.controller_position_m),
                     "tcp_actual_m": _json_vec(status.tcp_actual_position_m),
                     "tcp_target_m": _json_vec(status.tcp_target_position_m),
+                    "arm_speed_scale": speed_scaler.arm_scale,
+                    "gripper_speed_scale": speed_scaler.gripper_scale,
                 }
             )
             fault_logger.observe_frame(
@@ -1091,6 +1241,7 @@ def _run_arm(args, *, session=None, arm_id=None, observer=None) -> None:
                     finally:
                         kinematics.close()
         finally:
+            speed_scaler.close()
             telemetry_pub.close()
             if csv_logger is not None:
                 try:
