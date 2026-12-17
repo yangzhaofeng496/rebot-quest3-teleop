@@ -1,0 +1,1620 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ReBot B601-RS 遥操作网页上位机</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three/three.module.min.js"
+      }
+    }
+  </script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --bg-grad: radial-gradient(circle at 20% 0%, #1e293b 0%, #0f172a 55%, #090e1a 100%);
+      --card: rgba(27, 35, 54, 0.88);
+      --card-solid: #1b2336;
+      --muted: #272f42;
+      --border: rgba(148, 163, 184, 0.22);
+      --text: #f8fafc;
+      --sub: #94a3b8;
+      --green: #22c55e;
+      --blue: #38bdf8;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      min-height: 100vh;
+    }
+    body {
+      background: var(--bg-grad);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      display: flex;
+      flex-direction: column;
+      padding: 14px 18px 18px;
+    }
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      flex: 1;
+      min-height: 0;
+      width: 100%;
+    }
+    #overlay-root:xr-overlay {
+      background: transparent !important;
+    }
+    html:has(body.in-ar), body.in-ar {
+      background: transparent !important;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      backdrop-filter: blur(12px);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand svg {
+      width: 24px;
+      height: 24px;
+      color: var(--green);
+      flex-shrink: 0;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+    }
+    .brand span {
+      font-size: 12px;
+      color: var(--sub);
+      display: block;
+    }
+    .status-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--muted);
+      color: var(--sub);
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .pill .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .pill.ok { color: #86efac; background: rgba(20, 83, 45, 0.55); border-color: rgba(34, 197, 94, 0.4); }
+    .pill.active { color: #7dd3fc; background: rgba(12, 74, 110, 0.6); border-color: rgba(56, 189, 248, 0.5); }
+    .pill.warn { color: #fde68a; background: rgba(120, 53, 15, 0.55); border-color: rgba(245, 158, 11, 0.4); }
+    .pill.err { color: #fca5a5; background: rgba(127, 29, 29, 0.6); border-color: rgba(239, 68, 68, 0.45); }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: #273248;
+      color: var(--text);
+      cursor: pointer;
+      text-decoration: none;
+      transition: background 180ms ease, border-color 180ms ease;
+    }
+    .btn:hover { background: #334155; border-color: rgba(148, 163, 184, 0.45); }
+    .btn:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+    .btn.primary { background: #166534; border-color: rgba(34, 197, 94, 0.5); color: #dcfce7; }
+    .btn.primary:hover { background: #15803d; }
+    .btn.danger { background: #7f1d1d; border-color: rgba(239, 68, 68, 0.5); color: #fee2e2; }
+    .btn.danger:hover { background: #991b1b; }
+    .btn.xr { background: #1d4ed8; border-color: rgba(56, 189, 248, 0.5); color: #eff6ff; }
+    .btn.xr:hover { background: #2563eb; }
+    .btn:disabled { opacity: 0.42; cursor: not-allowed; }
+    .btn.sm { padding: 4px 9px; font-size: 11.5px; border-radius: 7px; }
+    body.in-ar {
+      background: transparent !important;
+      padding: 6px 8px;
+      height: 100vh;
+      overflow: hidden;
+    }
+    body.in-ar .app-shell { gap: 6px; }
+    body.in-ar .topbar { padding: 6px 10px; background: rgba(15, 23, 42, 0.78); }
+    body.in-ar .grid {
+      display: grid !important;
+      grid-template-columns: 1.08fr 1fr !important;
+      gap: 8px;
+    }
+    body.in-ar .card {
+      min-height: 0;
+      background: rgba(15, 23, 42, 0.72);
+    }
+    body.in-ar .card-head { padding: 7px 10px; }
+    body.in-ar .card-foot { padding: 7px 10px; gap: 6px; }
+    body.in-ar .viewport {
+      min-height: 140px;
+      background: rgba(11, 18, 32, 0.52);
+    }
+    body.in-ar .joints-grid {
+      grid-template-columns: repeat(7, minmax(0, 1fr)) !important;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: 1.12fr 1fr;
+      gap: 14px;
+      flex: 1;
+      min-height: 0;
+    }
+    @media (max-width: 1080px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      backdrop-filter: blur(12px);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      min-height: 620px;
+    }
+    .card-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.42);
+    }
+    .card-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 14.5px;
+      font-weight: 700;
+    }
+    .card-title svg { width: 18px; height: 18px; color: var(--blue); }
+    .card-tools {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .viewport {
+      position: relative;
+      flex: 1;
+      min-height: 360px;
+      background: radial-gradient(circle at 50% 45%, #162238 0%, #0b1220 100%);
+    }
+    .viewport canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      outline: none;
+    }
+    .vp-overlay {
+      position: absolute;
+      top: 10px;
+      left: 12px;
+      pointer-events: none;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11.5px;
+      color: var(--sub);
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      backdrop-filter: blur(6px);
+    }
+    .vp-overlay strong { color: var(--text); font-weight: 600; }
+    .axis-legend {
+      display: inline-flex;
+      gap: 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    .ax-x { color: #f87171; }
+    .ax-y { color: #4ade80; }
+    .ax-z { color: #60a5fa; }
+
+    .card-foot {
+      padding: 12px 14px;
+      border-top: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.55);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .joints-grid {
+      display: grid;
+      grid-template-columns: repeat(7, minmax(0, 1fr));
+      gap: 6px;
+    }
+    @media (max-width: 1400px) {
+      .joints-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    }
+    .joint-box {
+      background: rgba(30, 41, 59, 0.72);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 6px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .joint-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      font-size: 11px;
+      color: var(--sub);
+    }
+    .joint-top b { color: var(--text); font-size: 11.5px; }
+    .joint-val {
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 700;
+      color: #e2e8f0;
+    }
+    .bar-track {
+      height: 4px;
+      border-radius: 2px;
+      background: #0f172a;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      width: 50%;
+      background: linear-gradient(90deg, var(--blue), var(--green));
+      transition: width 60ms linear;
+    }
+
+    .teleop-metrics {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .metric-card {
+      background: rgba(30, 41, 59, 0.72);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+    }
+    .metric-label {
+      font-size: 11px;
+      color: var(--sub);
+      margin-bottom: 4px;
+    }
+    .metric-mono {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      font-weight: 600;
+      line-height: 1.45;
+      color: var(--text);
+    }
+    .ops-row {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+    }
+    @media (max-width: 640px) {
+      .ops-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .op-item {
+      background: rgba(30, 41, 59, 0.65);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 7px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      transition: border-color 140ms ease, background 140ms ease;
+    }
+    .op-item.on-blue {
+      border-color: rgba(56, 189, 248, 0.8);
+      background: rgba(14, 116, 144, 0.35);
+    }
+    .op-item.on-green {
+      border-color: rgba(34, 197, 94, 0.8);
+      background: rgba(21, 128, 61, 0.35);
+    }
+    .op-item.on-amber {
+      border-color: rgba(245, 158, 11, 0.85);
+      background: rgba(180, 83, 9, 0.35);
+    }
+    .op-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11.5px;
+      font-weight: 700;
+    }
+    .op-sub {
+      font-size: 10.5px;
+      color: var(--sub);
+    }
+    .preview-panel {
+      display: none;
+      padding: 8px 10px;
+      border-radius: 9px;
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px dashed var(--border);
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .preview-panel.open { display: flex; }
+    .preview-slider {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+      font-family: var(--mono);
+    }
+    .preview-slider input { width: 72px; }
+    .banner-err {
+      display: none;
+      padding: 6px 12px;
+      font-size: 12px;
+      border-radius: 8px;
+      background: rgba(127, 29, 29, 0.65);
+      border: 1px solid rgba(239, 68, 68, 0.5);
+      color: #fecaca;
+    }
+    .banner-err.show { display: block; }
+  </style>
+</head>
+<body>
+  <div id="overlay-root" class="app-shell">
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <path d="M12 3v3m0 12v3M3 12h3m12 0h3" stroke-linecap="round"/>
+        <circle cx="12" cy="12" r="5"/>
+        <circle cx="12" cy="12" r="1.5" fill="currentColor"/>
+      </svg>
+      <div>
+        <h1>ReBot B601-RS 遥操作上位机</h1>
+        <span>左侧实时 URDF 关节孪生 · 右侧手柄相对位移（按下从中心原点触发）</span>
+      </div>
+    </div>
+
+    <div class="status-strip">
+      <span id="ws-pill" class="pill warn"><span class="dot"></span>上位机连接中</span>
+      <span id="robot-source-pill" class="pill"><span class="dot"></span>机械臂：离线</span>
+      <span id="torque-pill" class="pill"><span class="dot"></span>使能：未知</span>
+      <span id="vr-pill" class="pill"><span class="dot"></span>VR 手柄：未连接</span>
+      <span id="xr-pill" class="pill"><span class="dot"></span>WebXR：检测中</span>
+      <span id="hz-pill" class="pill">-- Hz</span>
+    </div>
+
+    <div class="actions">
+      <button id="btn-ar" class="btn xr" type="button" disabled>进入 MR 透视 (AR)</button>
+      <button id="btn-vr" class="btn" type="button" disabled>进入 VR 采集</button>
+      <button id="btn-stop" class="btn danger" type="button" style="display:none">退出 XR</button>
+      <button id="btn-can-toggle" class="btn primary" type="button">连接 CAN 直读电机</button>
+      <a class="btn" href="/" target="_blank" rel="noopener">简洁采集页</a>
+    </div>
+  </header>
+
+  <div id="err-banner" class="banner-err"></div>
+
+  <main class="grid">
+    <!-- 左框：机械臂实时 URDF 模型 -->
+    <section class="card" aria-label="机械臂实时 URDF 视图">
+      <div class="card-head">
+        <div class="card-title">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M4 20h16M7 20v-4l4-5 5 2 3-5" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="11" cy="11" r="1.5"/>
+            <circle cx="16" cy="13" r="1.5"/>
+          </svg>
+          <span>机械臂实时 URDF（ReBot-Arm-RS）</span>
+        </div>
+        <div class="card-tools">
+          <button id="btn-urdf-preview" class="btn sm" type="button">离线预览</button>
+          <button class="btn sm" data-cam-arm="reset" type="button">复位视角</button>
+          <button class="btn sm" data-cam-arm="front" type="button">正视</button>
+          <button class="btn sm" data-cam-arm="side" type="button">侧视</button>
+          <button class="btn sm" data-cam-arm="top" type="button">俯视</button>
+        </div>
+      </div>
+
+      <div class="viewport" id="arm-viewport">
+        <div class="vp-overlay">
+          <div><strong id="urdf-load-status">正在加载 ReBot_Arm_RS.urdf 与 STL 网格...</strong></div>
+          <div class="axis-legend">
+            <span class="ax-x">+X 前</span>
+            <span class="ax-y">+Y 左</span>
+            <span class="ax-z">+Z 上</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card-foot">
+        <div id="offline-preview" class="preview-panel">
+          <span style="font-size:11px;color:#94a3b8;">离线滑块调试（连上真机自动切换为实测角度）：</span>
+          <div class="preview-slider">J1 <input type="range" min="-160" max="160" value="0" data-sim-j="0"></div>
+          <div class="preview-slider">J2 <input type="range" min="0" max="180" value="45" data-sim-j="1"></div>
+          <div class="preview-slider">J3 <input type="range" min="0" max="180" value="45" data-sim-j="2"></div>
+          <div class="preview-slider">J4 <input type="range" min="-90" max="90" value="0" data-sim-j="3"></div>
+          <div class="preview-slider">J5 <input type="range" min="-90" max="90" value="0" data-sim-j="4"></div>
+          <div class="preview-slider">J6 <input type="range" min="-180" max="180" value="0" data-sim-j="5"></div>
+          <div class="preview-slider">G <input type="range" min="-150" max="175" value="0" data-sim-j="6"></div>
+        </div>
+        <div class="joints-grid" id="joints-grid"></div>
+      </div>
+    </section>
+
+    <!-- 右框：手柄相对运动 3D 视图（按下默认从中心开始） -->
+    <section class="card" aria-label="手柄相对位置与操作视图">
+      <div class="card-head">
+        <div class="card-title">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M12 2v20M2 12h20" stroke-linecap="round"/>
+            <circle cx="12" cy="12" r="8" stroke-dasharray="3 3"/>
+          </svg>
+          <span>手柄相对位置（按下从中心原点移动）</span>
+        </div>
+        <div class="card-tools">
+          <span id="vr-state-badge" class="pill"><span class="dot"></span>IDLE</span>
+          <button id="btn-clear-trail" class="btn sm" type="button">清除轨迹</button>
+          <button id="btn-cam-vr-reset" class="btn sm" type="button">复位视角</button>
+        </div>
+      </div>
+
+      <div class="viewport" id="vr-viewport">
+        <div class="vp-overlay">
+          <div><strong id="vr-hint-line">松开状态：光标停在中心 (0, 0, 0)，按住食指 Trigger 即从中心开始移动</strong></div>
+          <div class="axis-legend">
+            <span class="ax-x">+X 前(红)</span>
+            <span class="ax-y">+Y 左(绿)</span>
+            <span class="ax-z">+Z 上(蓝)</span>
+            <span>网格间距: 0.10 m</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card-foot">
+        <div class="teleop-metrics">
+          <div class="metric-card">
+            <div class="metric-label">手柄相对位移（相对按下瞬间中心原点）</div>
+            <div class="metric-mono" id="rel-pos-readout">
+              ΔX: +0.0000 m &nbsp; ΔY: +0.0000 m &nbsp; ΔZ: +0.0000 m<br/>
+              ΔR: +0.0° &nbsp;&nbsp;&nbsp;&nbsp; ΔP: +0.0° &nbsp;&nbsp;&nbsp;&nbsp; ΔY: +0.0°
+            </div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-label">手柄空间坐标（XR 原生）与机械臂末端 TCP</div>
+            <div class="metric-mono" id="abs-pos-readout">
+              手柄 XR : X=+0.0000 &nbsp; Y=+0.0000 &nbsp; Z=+0.0000 m<br/>
+              末端 TCP: --
+            </div>
+          </div>
+        </div>
+
+        <div class="ops-row">
+          <div class="op-item" id="op-trigger">
+            <div class="op-head"><span>食指 Trigger</span><span id="op-trigger-val">0.00</span></div>
+            <div class="bar-track"><div class="bar-fill" id="op-trigger-bar" style="width:0%"></div></div>
+            <div class="op-sub">按住从中心相对跟随</div>
+          </div>
+          <div class="op-item" id="op-grip">
+            <div class="op-head"><span>中指 Grip</span><span id="op-grip-val">0.00</span></div>
+            <div class="bar-track"><div class="bar-fill" id="op-grip-bar" style="width:0%"></div></div>
+            <div class="op-sub">控制夹爪闭合 / 张开</div>
+          </div>
+          <div class="op-item" id="op-a">
+            <div class="op-head"><span>A 键</span><span id="op-a-val">松开</span></div>
+            <div class="op-sub">回初始位 + 自动开夹爪</div>
+          </div>
+          <div class="op-item" id="op-b">
+            <div class="op-head"><span>B 键</span><span id="op-b-val">松开</span></div>
+            <div class="op-sub">单按回零 / 零位双击断上使能</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from '/vendor/three/OrbitControls.js';
+    import { STLLoader } from '/vendor/three/STLLoader.js';
+
+    const JOINT_META = [
+      { key: 'J1', name: 'shoulder_pan', min: -160, max: 160 },
+      { key: 'J2', name: 'shoulder_lift', min: 0, max: 180 },
+      { key: 'J3', name: 'elbow_flex', min: 0, max: 180 },
+      { key: 'J4', name: 'wrist_flex', min: -90, max: 90 },
+      { key: 'J5', name: 'wrist_yaw', min: -90, max: 90 },
+      { key: 'J6', name: 'wrist_roll', min: -180, max: 180 },
+      { key: 'J7', name: 'gripper', min: -150, max: 175 },
+    ];
+
+    const jointsGrid = document.getElementById('joints-grid');
+    const jointCells = JOINT_META.map((m) => {
+      const box = document.createElement('div');
+      box.className = 'joint-box';
+      box.innerHTML = `
+        <div class="joint-top"><b>${m.key}</b><span>${m.name.replace('_', ' ')}</span></div>
+        <div class="joint-val" data-val>+0.0°</div>
+        <div class="bar-track"><div class="bar-fill" data-bar style="width:0%"></div></div>
+      `;
+      jointsGrid.appendChild(box);
+      return {
+        meta: m,
+        valEl: box.querySelector('[data-val]'),
+        barEl: box.querySelector('[data-bar]'),
+      };
+    });
+
+    function updateJointReadouts(anglesDeg) {
+      for (let i = 0; i < JOINT_META.length; i++) {
+        const val = Number(anglesDeg?.[i] ?? 0);
+        const { meta, valEl, barEl } = jointCells[i];
+        valEl.textContent = Number.isFinite(val) ? `${val >= 0 ? '+' : ''}${val.toFixed(1)}°` : '--';
+        const pct = Number.isFinite(val)
+          ? Math.max(0, Math.min(100, ((val - meta.min) / (meta.max - meta.min)) * 100))
+          : 0;
+        barEl.style.width = `${pct.toFixed(1)}%`;
+      }
+    }
+
+    // ---------- Helper: resize Three.js renderer cleanly ----------
+    function makeSceneViewport(container, cameraPos, targetPos) {
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera(42, 1, 0.02, 50);
+      camera.position.set(...cameraPos);
+
+      const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      container.appendChild(renderer.domElement);
+
+      const controls = new OrbitControls(camera, renderer.domElement);
+      controls.target.set(...targetPos);
+      controls.enableDamping = true;
+      controls.dampingFactor = 0.08;
+      controls.update();
+
+      const hemi = new THREE.HemisphereLight(0xe2e8f0, 0x1e293b, 1.15);
+      scene.add(hemi);
+      const dir = new THREE.DirectionalLight(0xffffff, 1.4);
+      dir.position.set(1.2, 2.0, 1.4);
+      dir.castShadow = true;
+      dir.shadow.mapSize.set(1024, 1024);
+      scene.add(dir);
+      const rim = new THREE.DirectionalLight(0x7dd3fc, 0.55);
+      rim.position.set(-1.2, 0.8, -1.0);
+      scene.add(rim);
+
+      function resize() {
+        const w = container.clientWidth || 1;
+        const h = container.clientHeight || 1;
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+        renderer.setSize(w, h, false);
+      }
+      new ResizeObserver(resize).observe(container);
+      resize();
+
+      return { scene, camera, renderer, controls, resize };
+    }
+
+    // ---------- LEFT PANEL: B601-RS URDF 3D Viewer ----------
+    const armViewport = document.getElementById('arm-viewport');
+    const armStage = makeSceneViewport(armViewport, [0.58, 0.42, 0.58], [0, 0.22, 0]);
+    const armGrid = new THREE.GridHelper(1.2, 12, 0x475569, 0x1e293b);
+    armStage.scene.add(armGrid);
+
+    const floorGeo = new THREE.CircleGeometry(0.65, 48);
+    const floorMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.9, metalness: 0.1 });
+    const floorMesh = new THREE.Mesh(floorGeo, floorMat);
+    floorMesh.rotation.x = -Math.PI / 2;
+    floorMesh.position.y = -0.001;
+    floorMesh.receiveShadow = true;
+    armStage.scene.add(floorMesh);
+
+    // Z-up (robot URDF) -> Y-up (Three.js)
+    const urdfRoot = new THREE.Group();
+    urdfRoot.rotation.x = -Math.PI / 2;
+    armStage.scene.add(urdfRoot);
+
+    const worldAxes = new THREE.AxesHelper(0.16);
+    urdfRoot.add(worldAxes);
+
+    const urdfJoints = {};
+    const urdfLoadStatus = document.getElementById('urdf-load-status');
+
+    function parseVec3(str, fallback = [0, 0, 0]) {
+      if (!str) return fallback;
+      const parts = str.trim().split(/\s+/).map(Number);
+      return parts.length === 3 && parts.every(Number.isFinite) ? parts : fallback;
+    }
+
+    async function loadB601RSUrdf() {
+      const urdfUrl = '/urdf/RS/urdf/ReBot_Arm_RS.urdf';
+      const resp = await fetch(urdfUrl);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const xmlText = await resp.text();
+      const doc = new DOMParser().parseFromString(xmlText, 'application/xml');
+      const robotEl = doc.querySelector('robot');
+      if (!robotEl) throw new Error('Invalid URDF XML');
+
+      const materials = {};
+      for (const matEl of robotEl.querySelectorAll(':scope > material')) {
+        const name = matEl.getAttribute('name');
+        const colEl = matEl.querySelector('color');
+        const rgba = (colEl?.getAttribute('rgba') || '0.7 0.7 0.7 1').trim().split(/\s+/).map(Number);
+        const color = new THREE.Color(rgba[0], rgba[1], rgba[2]);
+        const isSilver = name === 'rs_anodized_silver';
+        const isGreen = name === 'rs_seeed_green';
+        materials[name] = new THREE.MeshStandardMaterial({
+          color,
+          roughness: isSilver ? 0.35 : isGreen ? 0.42 : 0.65,
+          metalness: isSilver ? 0.72 : 0.18,
+          transparent: (rgba[3] ?? 1) < 0.99,
+          opacity: rgba[3] ?? 1,
+        });
+      }
+
+      const links = {};
+      const stlLoader = new STLLoader();
+      const meshCache = new Map();
+      const loadMesh = (resolvedUrl) => {
+        if (!meshCache.has(resolvedUrl)) {
+          meshCache.set(resolvedUrl, new Promise((resolve, reject) => {
+            stlLoader.load(resolvedUrl, resolve, undefined, reject);
+          }));
+        }
+        return meshCache.get(resolvedUrl);
+      };
+
+      const meshPromises = [];
+      for (const linkEl of robotEl.querySelectorAll(':scope > link')) {
+        const name = linkEl.getAttribute('name');
+        const linkGroup = new THREE.Group();
+        linkGroup.name = name;
+        links[name] = linkGroup;
+
+        for (const visEl of linkEl.querySelectorAll(':scope > visual')) {
+          const meshEl = visEl.querySelector('geometry > mesh');
+          if (!meshEl) continue;
+          const filename = meshEl.getAttribute('filename');
+          if (!filename) continue;
+          const scale = parseVec3(meshEl.getAttribute('scale'), [1, 1, 1]);
+          const originEl = visEl.querySelector('origin');
+          const xyz = parseVec3(originEl?.getAttribute('xyz'));
+          const rpy = parseVec3(originEl?.getAttribute('rpy'));
+          const matName = visEl.querySelector('material')?.getAttribute('name') || '';
+          const mat = materials[matName] || new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.5, metalness: 0.3 });
+
+          const holder = new THREE.Group();
+          holder.position.set(xyz[0], xyz[1], xyz[2]);
+          holder.quaternion.setFromEuler(new THREE.Euler(rpy[0], rpy[1], rpy[2], 'ZYX'));
+          linkGroup.add(holder);
+
+          const resolvedUrl = new URL(filename, new URL(urdfUrl, window.location.origin)).pathname;
+          meshPromises.push(
+            loadMesh(resolvedUrl).then((geom) => {
+              const mesh = new THREE.Mesh(geom, mat);
+              mesh.scale.set(scale[0], scale[1], scale[2]);
+              mesh.castShadow = true;
+              mesh.receiveShadow = true;
+              holder.add(mesh);
+            }).catch((err) => {
+              console.warn('STL load failed:', resolvedUrl, err);
+            })
+          );
+        }
+      }
+
+      const childSet = new Set();
+      for (const jointEl of robotEl.querySelectorAll(':scope > joint')) {
+        const jName = jointEl.getAttribute('name');
+        const jType = jointEl.getAttribute('type') || 'fixed';
+        const parentName = jointEl.querySelector('parent')?.getAttribute('link');
+        const childName = jointEl.querySelector('child')?.getAttribute('link');
+        const parentGroup = links[parentName];
+        const childGroup = links[childName];
+        if (!parentGroup || !childGroup) continue;
+        childSet.add(childName);
+
+        const originEl = jointEl.querySelector('origin');
+        const xyz = parseVec3(originEl?.getAttribute('xyz'));
+        const rpy = parseVec3(originEl?.getAttribute('rpy'));
+        const axisArr = parseVec3(jointEl.querySelector('axis')?.getAttribute('xyz'), [0, 0, 1]);
+        const axisVec = new THREE.Vector3(axisArr[0], axisArr[1], axisArr[2]);
+        if (axisVec.lengthSq() > 0) axisVec.normalize();
+
+        const jointOrigin = new THREE.Group();
+        jointOrigin.position.set(xyz[0], xyz[1], xyz[2]);
+        jointOrigin.quaternion.setFromEuler(new THREE.Euler(rpy[0], rpy[1], rpy[2], 'ZYX'));
+
+        const motionGroup = new THREE.Group();
+        motionGroup.name = `joint_${jName}`;
+        jointOrigin.add(motionGroup);
+        motionGroup.add(childGroup);
+        parentGroup.add(jointOrigin);
+
+        urdfJoints[jName] = { type: jType, axis: axisVec, motionGroup };
+      }
+
+      for (const [linkName, grp] of Object.entries(links)) {
+        if (!childSet.has(linkName)) {
+          urdfRoot.add(grp);
+        }
+      }
+
+      await Promise.all(meshPromises);
+      urdfLoadStatus.textContent = 'URDF 模型已就绪 (ReBot_Arm_RS + STL 网格)';
+    }
+
+    let lastAnglesDeg = [0, 0, 0, 0, 0, 0, 0];
+
+    function applyAnglesToJointMap(jointMap, anglesDeg) {
+      if (!anglesDeg || anglesDeg.length < 6) return;
+      for (let i = 0; i < 6; i++) {
+        const j = jointMap[`joint${i + 1}`];
+        if (!j) continue;
+        const rad = THREE.MathUtils.degToRad(Number(anglesDeg[i]) || 0);
+        j.motionGroup.quaternion.setFromAxisAngle(j.axis, rad);
+      }
+      const gDeg = Number(anglesDeg[6] ?? -150);
+      const slideM = Math.max(0, Math.min(1, (gDeg - (-150.0)) / (175.0 - (-150.0)))) * 0.04;
+      for (const gName of ['gripper_joint1', 'gripper_joint2']) {
+        const gj = jointMap[gName];
+        if (!gj) continue;
+        gj.motionGroup.position.copy(gj.axis).multiplyScalar(slideM);
+      }
+    }
+
+    function applyArmAnglesToUrdf(anglesDeg) {
+      if (!anglesDeg || anglesDeg.length < 6) return;
+      lastAnglesDeg = anglesDeg.slice();
+      applyAnglesToJointMap(urdfJoints, anglesDeg);
+    }
+
+    loadB601RSUrdf().catch((err) => {
+      urdfLoadStatus.textContent = `URDF 加载失败: ${err.message}`;
+    });
+
+    const ARM_CAM_PRESETS = {
+      reset: { pos: [0.58, 0.42, 0.58], target: [0, 0.22, 0] },
+      front: { pos: [0.78, 0.28, 0.0], target: [0, 0.22, 0] },
+      side: { pos: [0.0, 0.28, 0.78], target: [0, 0.22, 0] },
+      top: { pos: [0.01, 0.92, 0.01], target: [0, 0.12, 0] },
+    };
+    document.querySelectorAll('[data-cam-arm]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const p = ARM_CAM_PRESETS[btn.dataset.camArm];
+        if (!p) return;
+        armStage.camera.position.set(...p.pos);
+        armStage.controls.target.set(...p.target);
+        armStage.controls.update();
+      });
+    });
+
+    // ---------- RIGHT PANEL: Controller Relative Pose 3D Viewer ----------
+    const vrViewport = document.getElementById('vr-viewport');
+    const vrStage = makeSceneViewport(vrViewport, [0.42, 0.34, 0.42], [0, 0, 0]);
+
+    // Same Z-up -> Y-up orientation as robot URDF so directions match!
+    const vrRobotFrame = new THREE.Group();
+    vrRobotFrame.rotation.x = -Math.PI / 2;
+    vrStage.scene.add(vrRobotFrame);
+
+    // Horizontal reference grid + concentric metric rings (0.1m, 0.2m, 0.3m)
+    const vrGrid = new THREE.GridHelper(0.8, 8, 0x334155, 0x1e293b);
+    vrStage.scene.add(vrGrid);
+    for (const r of [0.1, 0.2, 0.3]) {
+      const ringGeo = new THREE.RingGeometry(r - 0.0015, r + 0.0015, 64);
+      const ringMat = new THREE.MeshBasicMaterial({ color: 0x334155, side: THREE.DoubleSide });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      vrRobotFrame.add(ring);
+    }
+
+    // Center origin crosshair + XYZ axes
+    const originAxes = new THREE.AxesHelper(0.22);
+    vrRobotFrame.add(originAxes);
+    const originAnchor = new THREE.Mesh(
+      new THREE.SphereGeometry(0.011, 20, 20),
+      new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0x78350f, roughness: 0.3 })
+    );
+    vrRobotFrame.add(originAnchor);
+
+    // Moving controller marker (starts at center (0,0,0) when Trigger pressed)
+    const ctrlMarker = new THREE.Group();
+    const ctrlBall = new THREE.Mesh(
+      new THREE.SphereGeometry(0.018, 24, 24),
+      new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0369a1, roughness: 0.25 })
+    );
+    ctrlMarker.add(ctrlBall);
+    ctrlMarker.add(new THREE.AxesHelper(0.11));
+    vrRobotFrame.add(ctrlMarker);
+
+    // 3D trajectory trail from (0,0,0)
+    const MAX_TRAIL = 500;
+    const trailPositions = new Float32Array(MAX_TRAIL * 3);
+    const trailGeo = new THREE.BufferGeometry();
+    trailGeo.setAttribute('position', new THREE.BufferAttribute(trailPositions, 3));
+    trailGeo.setDrawRange(0, 0);
+    const trailMat = new THREE.LineBasicMaterial({ color: 0x22c55e });
+    const trailLine = new THREE.Line(trailGeo, trailMat);
+    trailLine.frustumCulled = false;
+    vrRobotFrame.add(trailLine);
+    let trailCount = 0;
+
+    function resetTrail(anchorToOrigin = true) {
+      trailCount = 0;
+      if (anchorToOrigin) {
+        trailPositions[0] = 0;
+        trailPositions[1] = 0;
+        trailPositions[2] = 0;
+        trailCount = 1;
+      }
+      trailGeo.setDrawRange(0, trailCount);
+      trailGeo.attributes.position.needsUpdate = true;
+    }
+
+    function appendTrailPoint(x, y, z) {
+      if (trailCount > 0) {
+        const px = trailPositions[(trailCount - 1) * 3];
+        const py = trailPositions[(trailCount - 1) * 3 + 1];
+        const pz = trailPositions[(trailCount - 1) * 3 + 2];
+        const distSq = (x - px) ** 2 + (y - py) ** 2 + (z - pz) ** 2;
+        if (distSq < 1e-6) return;
+      }
+      if (trailCount >= MAX_TRAIL) {
+        trailPositions.copyWithin(0, 3);
+        trailCount = MAX_TRAIL - 1;
+      }
+      trailPositions[trailCount * 3] = x;
+      trailPositions[trailCount * 3 + 1] = y;
+      trailPositions[trailCount * 3 + 2] = z;
+      trailCount++;
+      trailGeo.setDrawRange(0, trailCount);
+      trailGeo.attributes.position.needsUpdate = true;
+    }
+
+    document.getElementById('btn-clear-trail').addEventListener('click', () => resetTrail(false));
+    document.getElementById('btn-cam-vr-reset').addEventListener('click', () => {
+      vrStage.camera.position.set(0.42, 0.34, 0.42);
+      vrStage.controls.target.set(0, 0, 0);
+      vrStage.controls.update();
+    });
+
+    // ---------- Offline Preview Sliders ----------
+    const previewPanel = document.getElementById('offline-preview');
+    const simAngles = [0, 45, 45, 0, 0, 0, 0];
+    let robotLiveConnected = false;
+    document.getElementById('btn-urdf-preview').addEventListener('click', () => {
+      previewPanel.classList.toggle('open');
+      if (!robotLiveConnected) {
+        applyArmAnglesToUrdf(simAngles);
+        updateJointReadouts(simAngles);
+      }
+    });
+    document.querySelectorAll('[data-sim-j]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        simAngles[Number(inp.dataset.simJ)] = Number(inp.value);
+        if (!robotLiveConnected) {
+          applyArmAnglesToUrdf(simAngles);
+          updateJointReadouts(simAngles);
+        }
+      });
+    });
+
+    // ---------- UI Elements & WebSocket Telemetry ----------
+    const wsPill = document.getElementById('ws-pill');
+    const robotSourcePill = document.getElementById('robot-source-pill');
+    const torquePill = document.getElementById('torque-pill');
+    const vrPill = document.getElementById('vr-pill');
+    const hzPill = document.getElementById('hz-pill');
+    const btnCanToggle = document.getElementById('btn-can-toggle');
+    const errBanner = document.getElementById('err-banner');
+    const vrStateBadge = document.getElementById('vr-state-badge');
+    const vrHintLine = document.getElementById('vr-hint-line');
+    const relPosReadout = document.getElementById('rel-pos-readout');
+    const absPosReadout = document.getElementById('abs-pos-readout');
+
+    const opTrigger = document.getElementById('op-trigger');
+    const opTriggerVal = document.getElementById('op-trigger-val');
+    const opTriggerBar = document.getElementById('op-trigger-bar');
+    const opGrip = document.getElementById('op-grip');
+    const opGripVal = document.getElementById('op-grip-val');
+    const opGripBar = document.getElementById('op-grip-bar');
+    const opA = document.getElementById('op-a');
+    const opAVal = document.getElementById('op-a-val');
+    const opB = document.getElementById('op-b');
+    const opBVal = document.getElementById('op-b-val');
+
+    let canActive = false;
+    let prevVrActive = false;
+    let latestSnapshot = null;
+
+    function setPill(el, cls, text) {
+      el.className = `pill ${cls}`.trim();
+      el.innerHTML = `<span class="dot"></span>${text}`;
+    }
+
+    btnCanToggle.addEventListener('click', async () => {
+      const endpoint = canActive ? '/api/can/stop' : '/api/can/start';
+      try {
+        const res = await fetch(endpoint);
+        const data = await res.json();
+        if (!res.ok && data.message) {
+          errBanner.textContent = data.message;
+          errBanner.classList.add('show');
+        } else {
+          errBanner.classList.remove('show');
+        }
+      } catch (err) {
+        errBanner.textContent = `CAN 切换请求失败: ${err.message}`;
+        errBanner.classList.add('show');
+      }
+    });
+
+    function handleSnapshot(snap) {
+      latestSnapshot = snap;
+      const robot = snap.robot || {};
+      const canPoll = snap.can_poll || {};
+      canActive = Boolean(canPoll.active);
+      btnCanToggle.textContent = canActive ? '断开 CAN 直读' : '连接 CAN 直读电机';
+      btnCanToggle.className = canActive ? 'btn danger' : 'btn primary';
+
+      if (canPoll.error) {
+        errBanner.textContent = `CAN 直读异常: ${canPoll.error}`;
+        errBanner.classList.add('show');
+      }
+
+      robotLiveConnected = Boolean(robot.connected && Array.isArray(robot.actual_deg) && robot.actual_deg.length >= 6);
+      if (robotLiveConnected) {
+        const srcLabel = robot.source === 'can_direct' ? 'CAN 只读直连' : '控制程序实时流';
+        setPill(robotSourcePill, 'ok', `机械臂：${srcLabel}`);
+        if (robot.source === 'can_direct') {
+          setPill(torquePill, 'warn', '使能：只读监测（未控力）');
+        } else if (robot.torque_disabled) {
+          setPill(torquePill, 'warn', '使能：已断使能 (自由拖动)');
+        } else if (!robot.feedback_valid) {
+          setPill(torquePill, 'err', '使能：反馈异常HOLD');
+        } else {
+          setPill(torquePill, 'ok', `使能：已上使能 (${(robot.state || 'idle').toUpperCase()})`);
+        }
+        hzPill.textContent = robot.loop_hz ? `${Number(robot.loop_hz).toFixed(1)} Hz` : '-- Hz';
+        applyArmAnglesToUrdf(robot.actual_deg);
+        updateJointReadouts(robot.actual_deg);
+      } else {
+        setPill(robotSourcePill, '', '机械臂：离线');
+        setPill(torquePill, '', '使能：未连接');
+        hzPill.textContent = '-- Hz';
+      }
+
+      // VR right-hand controller state
+      const vrRight = (snap.vr || {}).right;
+      if (!vrRight || vrRight.state === 'stale' || vrRight.state === 'waiting') {
+        setPill(vrPill, vrRight ? 'warn' : '', vrRight ? 'VR 手柄：未追踪/待机' : 'VR 手柄：未连接');
+        setPill(vrStateBadge, '', (vrRight?.state || 'OFFLINE').toUpperCase());
+        ctrlMarker.position.set(0, 0, 0);
+        ctrlMarker.quaternion.set(0, 0, 0, 1);
+        ctrlBall.material.color.setHex(0x64748b);
+        ctrlBall.material.emissive.setHex(0x1e293b);
+        vrHintLine.textContent = '等待头显手柄追踪上线（按下食指 Trigger 后从中心 (0,0,0) 开始移动）';
+        prevVrActive = false;
+        return;
+      }
+
+      const isActive = Boolean(vrRight.active);
+      setPill(vrPill, isActive ? 'active' : 'ok', isActive ? 'VR 手柄：激活控制中' : 'VR 手柄：已连接 (IDLE)');
+      setPill(vrStateBadge, isActive ? 'active' : 'ok', isActive ? 'ACTIVE' : 'IDLE');
+
+      const relPos = vrRight.relative_pose?.pos_m || [0, 0, 0];
+      const relQuat = vrRight.relative_pose?.quat_xyzw || [0, 0, 0, 1];
+      const relRpy = vrRight.relative_pose?.rpy_deg || [0, 0, 0];
+      const ctrlXr = vrRight.controller_pose?.xr_pos_m || [0, 0, 0];
+
+      if (isActive) {
+        if (!prevVrActive || vrRight.reference_captured) {
+          resetTrail(true);
+        }
+        ctrlMarker.position.set(relPos[0], relPos[1], relPos[2]);
+        ctrlMarker.quaternion.set(relQuat[0], relQuat[1], relQuat[2], relQuat[3]);
+        ctrlBall.material.color.setHex(0x22c55e);
+        ctrlBall.material.emissive.setHex(0x15803d);
+        appendTrailPoint(relPos[0], relPos[1], relPos[2]);
+        vrHintLine.textContent = 'ACTIVE：已以按下瞬间为中心 (0,0,0)，实时绘制相对移动轨迹';
+      } else {
+        // Released: always anchor controller dot back at center origin (0,0,0)
+        ctrlMarker.position.set(0, 0, 0);
+        ctrlMarker.quaternion.set(0, 0, 0, 1);
+        ctrlBall.material.color.setHex(0x38bdf8);
+        ctrlBall.material.emissive.setHex(0x0369a1);
+        vrHintLine.textContent = 'IDLE：已复位至中心原点 (0, 0, 0)，按下食指即从中心开始移动';
+      }
+      prevVrActive = isActive;
+
+      const fmtNum = (n, d = 4) => `${n >= 0 ? '+' : ''}${Number(n).toFixed(d)}`;
+      relPosReadout.innerHTML =
+        `ΔX: ${fmtNum(relPos[0])} m &nbsp; ΔY: ${fmtNum(relPos[1])} m &nbsp; ΔZ: ${fmtNum(relPos[2])} m<br/>` +
+        `ΔR: ${fmtNum(relRpy[0], 1)}° &nbsp;&nbsp;&nbsp; ΔP: ${fmtNum(relRpy[1], 1)}° &nbsp;&nbsp;&nbsp; ΔY: ${fmtNum(relRpy[2], 1)}°`;
+
+      const tcpStr = Array.isArray(robot.tcp_actual_m)
+        ? `X=${fmtNum(robot.tcp_actual_m[0])} Y=${fmtNum(robot.tcp_actual_m[1])} Z=${fmtNum(robot.tcp_actual_m[2])} m`
+        : '--';
+      absPosReadout.innerHTML =
+        `手柄 XR : X=${fmtNum(ctrlXr[0])} &nbsp; Y=${fmtNum(ctrlXr[1])} &nbsp; Z=${fmtNum(ctrlXr[2])} m<br/>` +
+        `末端 TCP: ${tcpStr}`;
+
+      const btns = vrRight.buttons || {};
+      const trigVal = Number(btns.trigger ?? 0);
+      const gripVal = Number(btns.grip ?? 0);
+      const aDown = Boolean(btns.primary);
+      const bDown = Boolean(btns.secondary);
+
+      opTriggerVal.textContent = trigVal.toFixed(2);
+      opTriggerBar.style.width = `${Math.round(trigVal * 100)}%`;
+      opTrigger.className = `op-item ${trigVal >= 0.6 ? 'on-blue' : ''}`.trim();
+
+      opGripVal.textContent = gripVal.toFixed(2);
+      opGripBar.style.width = `${Math.round(gripVal * 100)}%`;
+      opGrip.className = `op-item ${gripVal >= 0.2 ? 'on-green' : ''}`.trim();
+
+      opAVal.textContent = aDown ? '按下 (回初始位)' : '松开';
+      opA.className = `op-item ${aDown ? 'on-amber' : ''}`.trim();
+
+      opBVal.textContent = bDown ? '按下' : '松开';
+      opB.className = `op-item ${bDown ? 'on-amber' : ''}`.trim();
+    }
+
+    function connectDashboardWS() {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${location.host}/dashboard_ws`);
+      ws.onopen = () => {
+        setPill(wsPill, 'ok', '上位机流已连接');
+      };
+      ws.onmessage = (ev) => {
+        try {
+          handleSnapshot(JSON.parse(ev.data));
+        } catch (err) {
+          console.error(err);
+        }
+      };
+      ws.onclose = () => {
+        setPill(wsPill, 'warn', '上位机重连中...');
+        setTimeout(connectDashboardWS, 1000);
+      };
+      ws.onerror = () => {
+        setPill(wsPill, 'err', '上位机连接错误');
+      };
+    }
+
+    connectDashboardWS();
+
+    function renderDashboardCanvases() {
+      armStage.controls.update();
+      vrStage.controls.update();
+      armStage.renderer.render(armStage.scene, armStage.camera);
+      vrStage.renderer.render(vrStage.scene, vrStage.camera);
+    }
+
+    function animate() {
+      if (!xrSession) {
+        renderDashboardCanvases();
+      }
+      requestAnimationFrame(animate);
+    }
+
+    // ---------- Embedded WebXR Session (In-headset 2-panel Webpage Mirror Plane; no 3D world objects) ----------
+    const xrPill = document.getElementById('xr-pill');
+    const btnAr = document.getElementById('btn-ar');
+    const btnVr = document.getElementById('btn-vr');
+    const btnStop = document.getElementById('btn-stop');
+
+    let xrSession = null;
+    let xrRenderer = null;
+    let xrScene = null;
+    let xrCamera = null;
+    let xrPanelMesh = null;
+    let xrPanelCanvas = null;
+    let xrPanelCtx = null;
+    let xrPanelTex = null;
+    let needsPlacePanel = false;
+    let panelGrab = {
+      active: false,
+      handedness: null,
+      localOffset: new THREE.Vector3(0, 0, -0.7),
+    };
+    let lastDomRenderMs = 0;
+    let teleopWs = null;
+
+    function poseToObj(pose) {
+      if (!pose) return null;
+      const p = pose.transform.position;
+      const q = pose.transform.orientation;
+      return { pos: [p.x, p.y, p.z], quat: [q.x, q.y, q.z, q.w] };
+    }
+
+    function openTeleopWS() {
+      if (teleopWs && (teleopWs.readyState === WebSocket.OPEN || teleopWs.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      teleopWs = new WebSocket(`${proto}//${location.host}/ws`);
+    }
+
+    function closeTeleopWS() {
+      if (teleopWs) {
+        try { teleopWs.close(); } catch {}
+        teleopWs = null;
+      }
+    }
+
+    async function checkXR() {
+      if (!navigator.xr) {
+        setPill(xrPill, '', 'WebXR：仅电脑监测');
+        return;
+      }
+      const [arOk, vrOk] = await Promise.all([
+        navigator.xr.isSessionSupported('immersive-ar').catch(() => false),
+        navigator.xr.isSessionSupported('immersive-vr').catch(() => false),
+      ]);
+      btnAr.disabled = !arOk;
+      btnVr.disabled = !vrOk;
+      setPill(xrPill, (arOk || vrOk) ? 'ok' : '', (arOk || vrOk) ? 'WebXR：就绪' : 'WebXR：仅电脑监测');
+    }
+
+    function roundRectPath(ctx, x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, r);
+    }
+
+    function drawChip(ctx, x, y, text, fg, bg, border) {
+      ctx.font = '600 17px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      const w = ctx.measureText(text).width + 24;
+      roundRectPath(ctx, x, y, w, 30, 15);
+      ctx.fillStyle = bg;
+      ctx.fill();
+      ctx.strokeStyle = border;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.fillStyle = fg;
+      ctx.fillText(text, x + 12, y + 21);
+      return x + w + 10;
+    }
+
+    function drawContainCanvas(ctx, srcCanvas, dx, dy, dw, dh) {
+      if (!srcCanvas || srcCanvas.width <= 0 || srcCanvas.height <= 0) return;
+      const scale = Math.min(dw / srcCanvas.width, dh / srcCanvas.height);
+      const rw = srcCanvas.width * scale;
+      const rh = srcCanvas.height * scale;
+      const rx = dx + (dw - rw) * 0.5;
+      const ry = dy + (dh - rh) * 0.5;
+      ctx.drawImage(srcCanvas, rx, ry, rw, rh);
+    }
+
+    function drawXrWebPanel() {
+      if (!xrPanelCtx || !xrPanelTex) return;
+      const ctx = xrPanelCtx;
+      const W = xrPanelCanvas.width;
+      const H = xrPanelCanvas.height;
+
+      ctx.clearRect(0, 0, W, H);
+      roundRectPath(ctx, 4, 4, W - 8, H - 8, 22);
+      ctx.fillStyle = 'rgba(11, 18, 32, 0.88)';
+      ctx.fill();
+      ctx.strokeStyle = panelGrab.active ? 'rgba(34, 197, 94, 0.9)' : 'rgba(56, 189, 248, 0.45)';
+      ctx.lineWidth = panelGrab.active ? 4 : 2;
+      ctx.stroke();
+
+      // Header strip
+      roundRectPath(ctx, 18, 16, W - 36, 54, 14);
+      ctx.fillStyle = 'rgba(23, 32, 51, 0.92)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '700 22px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      ctx.fillText('ReBot B601-RS 遥操作上位机', 34, 50);
+
+      const snap = latestSnapshot || {};
+      const robot = snap.robot || {};
+      const vrRight = (snap.vr || {}).right;
+      const isActive = Boolean(vrRight?.active);
+
+      let cx = 360;
+      const robotOk = Boolean(robot.connected && Array.isArray(robot.actual_deg) && robot.actual_deg.length >= 6);
+      cx = drawChip(
+        ctx, cx, 28,
+        robotOk ? (robot.source === 'can_direct' ? '机械臂: CAN直读' : '机械臂: 实时流') : '机械臂: 离线',
+        robotOk ? '#86efac' : '#94a3b8',
+        robotOk ? 'rgba(20, 83, 45, 0.7)' : 'rgba(39, 47, 66, 0.9)',
+        robotOk ? 'rgba(34, 197, 94, 0.5)' : 'rgba(148, 163, 184, 0.3)'
+      );
+      const tDisabled = Boolean(robot.torque_disabled);
+      cx = drawChip(
+        ctx, cx, 28,
+        !robotOk ? '使能: 未知' : (robot.source === 'can_direct' ? '只读监测' : (tDisabled ? '已断使能' : '已上使能')),
+        !robotOk ? '#94a3b8' : (tDisabled || robot.source === 'can_direct' ? '#fde68a' : '#86efac'),
+        'rgba(30, 41, 59, 0.9)',
+        'rgba(148, 163, 184, 0.3)'
+      );
+      cx = drawChip(
+        ctx, cx, 28,
+        !vrRight || vrRight.state === 'stale' || vrRight.state === 'waiting'
+          ? '手柄: 待机'
+          : (isActive ? '手柄: ACTIVE' : '手柄: IDLE'),
+        isActive ? '#7dd3fc' : (vrRight ? '#86efac' : '#fde68a'),
+        isActive ? 'rgba(12, 74, 110, 0.75)' : 'rgba(30, 41, 59, 0.9)',
+        isActive ? 'rgba(56, 189, 248, 0.6)' : 'rgba(148, 163, 184, 0.3)'
+      );
+      const hzStr = robot.loop_hz ? `${Number(robot.loop_hz).toFixed(1)} Hz` : '-- Hz';
+      drawChip(ctx, cx, 28, hzStr, '#e2e8f0', 'rgba(39, 47, 66, 0.9)', 'rgba(148, 163, 184, 0.3)');
+
+      ctx.fillStyle = panelGrab.active ? '#86efac' : '#94a3b8';
+      ctx.font = '500 15px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      ctx.fillText(panelGrab.active ? '拖动中(松开摇杆固定)' : '按住摇杆: 拖动摆放', W - 188, 48);
+
+      // Left Card: Arm URDF
+      roundRectPath(ctx, 18, 82, 692, 720, 16);
+      ctx.fillStyle = 'rgba(20, 28, 46, 0.9)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '700 20px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      ctx.fillText('左框：机械臂实时 URDF 模型 (B601-RS)', 36, 116);
+
+      roundRectPath(ctx, 30, 130, 668, 496, 12);
+      ctx.fillStyle = '#0b1220';
+      ctx.fill();
+      drawContainCanvas(ctx, armStage.renderer.domElement, 30, 130, 668, 496);
+
+      // 7 joint boxes
+      const jLabels = ['J1 pan', 'J2 lift', 'J3 elbow', 'J4 w_flex', 'J5 w_yaw', 'J6 w_roll', 'J7 grip'];
+      const bw = 90;
+      for (let i = 0; i < 7; i++) {
+        const bx = 30 + i * (bw + 6);
+        const by = 640;
+        roundRectPath(ctx, bx, by, bw, 146, 10);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
+        ctx.stroke();
+
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '600 14px ui-monospace, monospace';
+        ctx.fillText(jLabels[i], bx + 8, by + 26);
+
+        const deg = Number(lastAnglesDeg[i] ?? 0);
+        ctx.fillStyle = i === 6 ? '#7dd3fc' : '#f8fafc';
+        ctx.font = '700 22px ui-monospace, monospace';
+        ctx.fillText(`${deg.toFixed(1)}°`, bx + 8, by + 68);
+
+        const meta = JOINT_META[i];
+        const ratio = Math.max(0, Math.min(1, (deg - meta.min) / (meta.max - meta.min)));
+        ctx.fillStyle = '#1e293b';
+        ctx.fillRect(bx + 8, by + 94, bw - 16, 8);
+        ctx.fillStyle = i === 6 ? '#38bdf8' : '#22c55e';
+        ctx.fillRect(bx + 8, by + 94, (bw - 16) * ratio, 8);
+      }
+
+      // Right Card: Controller Relative Pose
+      roundRectPath(ctx, 730, 82, 692, 720, 16);
+      ctx.fillStyle = 'rgba(20, 28, 46, 0.9)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '700 20px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      ctx.fillText('右框：手柄相对移动位置 (按下从中心开始)', 748, 116);
+
+      roundRectPath(ctx, 742, 130, 668, 496, 12);
+      ctx.fillStyle = '#0b1220';
+      ctx.fill();
+      drawContainCanvas(ctx, vrStage.renderer.domElement, 742, 130, 668, 496);
+
+      const relPos = vrRight?.relative_pose?.pos_m || [0, 0, 0];
+      const relRpy = vrRight?.relative_pose?.rpy_deg || [0, 0, 0];
+      const ctrlXr = vrRight?.controller_pose?.xr_pos_m || [0, 0, 0];
+      const fmt = (n, d = 3) => `${n >= 0 ? '+' : ''}${Number(n).toFixed(d)}`;
+
+      roundRectPath(ctx, 742, 640, 326, 82, 10);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+      ctx.fill();
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '600 14px -apple-system, sans-serif';
+      ctx.fillText('相对位移 (中心原点)', 754, 662);
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '600 16px ui-monospace, monospace';
+      ctx.fillText(`ΔX:${fmt(relPos[0])} ΔY:${fmt(relPos[1])} ΔZ:${fmt(relPos[2])}m`, 754, 688);
+      ctx.fillText(`ΔR:${fmt(relRpy[0], 1)} ΔP:${fmt(relRpy[1], 1)} ΔY:${fmt(relRpy[2], 1)}°`, 754, 712);
+
+      roundRectPath(ctx, 1084, 640, 326, 82, 10);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+      ctx.fill();
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '600 14px -apple-system, sans-serif';
+      ctx.fillText('手柄 XR 与末端 TCP', 1096, 662);
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '600 16px ui-monospace, monospace';
+      ctx.fillText(`XR : ${fmt(ctrlXr[0])} ${fmt(ctrlXr[1])} ${fmt(ctrlXr[2])}`, 1096, 688);
+      const tcpStr = Array.isArray(robot.tcp_actual_m)
+        ? `${fmt(robot.tcp_actual_m[0])} ${fmt(robot.tcp_actual_m[1])} ${fmt(robot.tcp_actual_m[2])}`
+        : '--';
+      ctx.fillText(`TCP: ${tcpStr}`, 1096, 712);
+
+      const btns = vrRight?.buttons || {};
+      const trigV = Number(btns.trigger ?? 0);
+      const gripV = Number(btns.grip ?? 0);
+      const btnItems = [
+        { label: `Trigger ${trigV.toFixed(2)}`, on: trigV >= 0.05, fill: trigV, col: '#22c55e' },
+        { label: `Grip ${gripV.toFixed(2)}`, on: gripV >= 0.05, fill: gripV, col: '#38bdf8' },
+        { label: `A 键: ${btns.primary ? '按下' : '松开'}`, on: Boolean(btns.primary), fill: btns.primary ? 1 : 0, col: '#f59e0b' },
+        { label: `B 键: ${btns.secondary ? '按下' : '松开'}`, on: Boolean(btns.secondary), fill: btns.secondary ? 1 : 0, col: '#f59e0b' },
+      ];
+      for (let i = 0; i < 4; i++) {
+        const bx = 742 + i * 168;
+        const by = 732;
+        const it = btnItems[i];
+        roundRectPath(ctx, bx, by, 160, 54, 10);
+        ctx.fillStyle = it.on ? 'rgba(20, 83, 45, 0.55)' : 'rgba(15, 23, 42, 0.9)';
+        ctx.fill();
+        ctx.strokeStyle = it.on ? it.col : 'rgba(148, 163, 184, 0.22)';
+        ctx.stroke();
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = '600 15px ui-monospace, monospace';
+        ctx.fillText(it.label, bx + 10, by + 26);
+        ctx.fillStyle = '#1e293b';
+        ctx.fillRect(bx + 10, by + 36, 140, 6);
+        ctx.fillStyle = it.col;
+        ctx.fillRect(bx + 10, by + 36, 140 * Math.max(0, Math.min(1, it.fill)), 6);
+      }
+
+      xrPanelTex.needsUpdate = true;
+    }
+
+    function placePanelInFrontOfHead(viewerPose) {
+      if (!viewerPose || !xrPanelMesh) return;
+      const p = viewerPose.transform.position;
+      const q = viewerPose.transform.orientation;
+      const hQuat = new THREE.Quaternion(q.x, q.y, q.z, q.w);
+      const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(hQuat);
+      forward.y = 0;
+      if (forward.lengthSq() < 1e-4) forward.set(0, 0, -1);
+      forward.normalize();
+      const targetPos = new THREE.Vector3(p.x + forward.x * 1.10, p.y - 0.04, p.z + forward.z * 1.10);
+      xrPanelMesh.position.copy(targetPos);
+      xrPanelMesh.lookAt(p.x, targetPos.y, p.z);
+    }
+
+    async function startXR(mode) {
+      if (xrSession) return;
+      errBanner.classList.remove('show');
+      errBanner.textContent = '';
+      openTeleopWS();
+
+      let session = null;
+      try {
+        session = await navigator.xr.requestSession(mode, { optionalFeatures: ['local-floor'] });
+      } catch (err) {
+        errBanner.textContent = `无法开启 WebXR (${mode}): ${err?.message || err}`;
+        errBanner.classList.add('show');
+        return;
+      }
+
+      xrSession = session;
+      btnAr.style.display = 'none';
+      btnVr.style.display = 'none';
+      btnStop.style.display = 'inline-flex';
+      setPill(xrPill, 'active', `WebXR：${mode === 'immersive-ar' ? 'MR 透视中' : 'VR 采集中'}`);
+
+      if (!xrPanelCanvas) {
+        xrPanelCanvas = document.createElement('canvas');
+        xrPanelCanvas.width = 1440;
+        xrPanelCanvas.height = 820;
+        xrPanelCtx = xrPanelCanvas.getContext('2d');
+        xrPanelTex = new THREE.CanvasTexture(xrPanelCanvas);
+        xrPanelTex.colorSpace = THREE.SRGBColorSpace;
+        xrPanelTex.minFilter = THREE.LinearFilter;
+      }
+
+      xrScene = new THREE.Scene();
+      xrCamera = new THREE.PerspectiveCamera();
+      xrPanelMesh = new THREE.Mesh(
+        new THREE.PlaneGeometry(1.18, 0.672),
+        new THREE.MeshBasicMaterial({ map: xrPanelTex, transparent: true, side: THREE.DoubleSide })
+      );
+      xrPanelMesh.position.set(0, 1.35, -1.10);
+      xrScene.add(xrPanelMesh);
+
+      const xrCanvas = document.createElement('canvas');
+      xrRenderer = new THREE.WebGLRenderer({ canvas: xrCanvas, antialias: true, alpha: true });
+      xrRenderer.setPixelRatio(1);
+      xrRenderer.outputColorSpace = THREE.SRGBColorSpace;
+      xrRenderer.setClearColor(mode === 'immersive-ar' ? 0x000000 : 0x0f172a, mode === 'immersive-ar' ? 0 : 1);
+      xrRenderer.xr.enabled = true;
+      xrRenderer.xr.setReferenceSpaceType('local-floor');
+
+      xrSession.addEventListener('end', () => {
+        if (xrRenderer) {
+          xrRenderer.setAnimationLoop(null);
+          xrRenderer.dispose();
+          xrRenderer = null;
+        }
+        xrSession = null;
+        xrPanelMesh = null;
+        btnAr.style.display = 'inline-flex';
+        btnVr.style.display = 'inline-flex';
+        btnStop.style.display = 'none';
+        setPill(xrPill, 'ok', 'WebXR：已停止');
+        closeTeleopWS();
+      });
+
+      try {
+        try {
+          await xrRenderer.xr.setSession(xrSession);
+        } catch {
+          xrRenderer.xr.setReferenceSpaceType('local');
+          await xrRenderer.xr.setSession(xrSession);
+        }
+
+        needsPlacePanel = true;
+        panelGrab.active = false;
+        panelGrab.handedness = null;
+        lastDomRenderMs = 0;
+        renderDashboardCanvases();
+        drawXrWebPanel();
+
+        xrRenderer.setAnimationLoop((time, frame) => {
+          if (!xrSession || !frame) return;
+          const refSpace = xrRenderer.xr.getReferenceSpace();
+          const viewerPose = refSpace ? frame.getViewerPose(refSpace) : null;
+          if (needsPlacePanel && viewerPose) {
+            placePanelInFrontOfHead(viewerPose);
+            needsPlacePanel = false;
+          }
+
+          const stickHands = {};
+          const payload = { ts: Date.now(), xrTime: time, head: poseToObj(viewerPose), controllers: {} };
+          for (const source of xrSession.inputSources) {
+            if (source.handedness !== 'left' && source.handedness !== 'right') continue;
+            if (source.hand || !source.gamepad) continue;
+            if (source.profiles && source.profiles.some(p => p.includes('hand'))) continue;
+            const gripPose = refSpace && source.gripSpace ? frame.getPose(source.gripSpace, refSpace) : null;
+            if (!gripPose || gripPose.emulatedPosition) continue;
+
+            const aimPose = refSpace && source.targetRaySpace ? frame.getPose(source.targetRaySpace, refSpace) : null;
+            const gp = source.gamepad;
+            if (gp.buttons?.[3]?.pressed) {
+              stickHands[source.handedness] = gripPose;
+            }
+            payload.controllers[source.handedness] = {
+              grip: poseToObj(gripPose),
+              aim: poseToObj(aimPose),
+              axes: Array.from(gp.axes),
+              buttons: gp.buttons.map(b => ({ pressed: b.pressed, touched: b.touched, value: b.value })),
+            };
+          }
+
+          // Hold thumbstick click to drag and position the MR webpage panel in 3D space
+          if (xrPanelMesh) {
+            if (panelGrab.active) {
+              const activePose = stickHands[panelGrab.handedness];
+              if (!activePose) {
+                panelGrab.active = false;
+                panelGrab.handedness = null;
+              } else {
+                const cp = activePose.transform.position;
+                const cq = activePose.transform.orientation;
+                const cPos = new THREE.Vector3(cp.x, cp.y, cp.z);
+                const cQuat = new THREE.Quaternion(cq.x, cq.y, cq.z, cq.w);
+                xrPanelMesh.position.copy(cPos).add(panelGrab.localOffset.clone().applyQuaternion(cQuat));
+                if (viewerPose) {
+                  const vp = viewerPose.transform.position;
+                  xrPanelMesh.lookAt(vp.x, xrPanelMesh.position.y, vp.z);
+                }
+              }
+            } else {
+              const grabHand = stickHands.right ? 'right' : (stickHands.left ? 'left' : null);
+              if (grabHand) {
+                const startPose = stickHands[grabHand];
+                const cp = startPose.transform.position;
+                const cq = startPose.transform.orientation;
+                const cPos = new THREE.Vector3(cp.x, cp.y, cp.z);
+                const cQuatInv = new THREE.Quaternion(cq.x, cq.y, cq.z, cq.w).invert();
+                if (viewerPose) {
+                  const vp = viewerPose.transform.position;
+                  const vPos = new THREE.Vector3(vp.x, vp.y, vp.z);
+                  if (xrPanelMesh.position.distanceTo(vPos) > 2.5) {
+                    placePanelInFrontOfHead(viewerPose);
+                  }
+                }
+                panelGrab.localOffset.copy(xrPanelMesh.position).sub(cPos).applyQuaternion(cQuatInv);
+                panelGrab.handedness = grabHand;
+                panelGrab.active = true;
+              }
+            }
+          }
+
+          if (teleopWs && teleopWs.readyState === WebSocket.OPEN) {
+            teleopWs.send(JSON.stringify(payload));
+          }
+
+          if (time - lastDomRenderMs >= 45) {
+            lastDomRenderMs = time;
+            renderDashboardCanvases();
+            drawXrWebPanel();
+          }
+
+          xrRenderer.render(xrScene, xrCamera);
+        });
+      } catch (err) {
+        errBanner.textContent = `启动 XR 失败: ${err?.message || err}`;
+        errBanner.classList.add('show');
+        if (xrSession) {
+          await xrSession.end().catch(() => {});
+        }
+      }
+    }
+
+    btnAr.addEventListener('click', () => startXR('immersive-ar'));
+    btnVr.addEventListener('click', () => startXR('immersive-vr'));
+    btnStop.addEventListener('click', () => xrSession?.end());
+
+    checkXR();
+    animate();
+  </script>
+</body>
+</html>

@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Quest 3 Robot Teleop Pose Streamer</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #10141c;
+      color: #eef2f8;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 16px;
+    }
+    body.in-ar { background: transparent; }
+    .panel {
+      width: 100%;
+      max-width: 760px;
+      background: rgba(20, 26, 38, 0.88);
+      border: 1px solid rgba(130, 160, 220, 0.25);
+      border-radius: 16px;
+      padding: 20px;
+      backdrop-filter: blur(8px);
+    }
+    h1 { margin: 0 0 8px 0; font-size: 22px; }
+    .status { font-size: 14px; color: #a9b8d4; margin-bottom: 12px; }
+    .hint { font-size: 14px; color: #cbd5e1; margin-bottom: 14px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 10px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 13px;
+      margin-right: 8px;
+    }
+    .ok { background: #14532d; color: #86efac; }
+    .warn { background: #78350f; color: #fde68a; }
+    .err { background: #7f1d1d; color: #fca5a5; }
+    .active { background: #1d4ed8; color: #dbeafe; }
+    .buttons { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 14px; }
+    button {
+      flex: 1;
+      min-width: 200px;
+      padding: 16px 20px;
+      font-size: 18px;
+      font-weight: 600;
+      border: none;
+      border-radius: 12px;
+      cursor: pointer;
+      color: #fff;
+      background: #2563eb;
+    }
+    button.secondary { background: #0f766e; }
+    button.stop { background: #dc2626; display: none; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    pre {
+      margin: 0;
+      padding: 14px;
+      border-radius: 10px;
+      background: rgba(8, 11, 18, 0.92);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="panel" id="overlay-root">
+    <h1>Quest 3 机械臂遥操作位姿采集</h1>
+    <div class="status">
+      <span id="ws-badge" class="badge warn">WS 连接中...</span>
+      <span id="xr-badge" class="badge warn">检测 WebXR...</span>
+      <span id="clutch-badge" class="badge warn">未激活 (按住食指扳机开始输出)</span>
+      <span id="fps-text">0 Hz</span>
+    </div>
+    <div class="hint">操作说明：进入 MR/VR 后，<strong>按住食指扳机（Trigger）</strong> 即锁定当前手柄为原点，持续向 Mac 输出机器人坐标系（X前/Y左/Z上）的相对位姿。</div>
+    <div class="buttons">
+      <button id="btn-ar" disabled>进入 MR 透视采集 (AR)</button>
+      <button id="btn-vr" class="secondary" disabled>进入 VR 采集</button>
+      <button id="btn-stop" class="stop">退出采集</button>
+      <a href="/dashboard" target="_blank" rel="noopener" style="flex:0 0 auto;display:inline-flex;align-items:center;padding:14px 18px;border-radius:12px;background:#334155;color:#f8fafc;text-decoration:none;font-weight:600;font-size:15px;">打开电脑端上位机看板</a>
+    </div>
+    <pre id="pose-log">等待进入 XR 会话...</pre>
+  </div>
+
+  <script>
+    const wsBadge = document.getElementById('ws-badge');
+    const xrBadge = document.getElementById('xr-badge');
+    const clutchBadge = document.getElementById('clutch-badge');
+    const fpsText = document.getElementById('fps-text');
+    const poseLog = document.getElementById('pose-log');
+    const btnAr = document.getElementById('btn-ar');
+    const btnVr = document.getElementById('btn-vr');
+    const btnStop = document.getElementById('btn-stop');
+    const overlayRoot = document.getElementById('overlay-root');
+
+    let ws = null;
+    let xrSession = null;
+    let xrRefSpace = null;
+    let gl = null;
+    let axesRenderer = null;
+    let frameCount = 0;
+    let lastFpsTime = performance.now();
+    let serverSummary = null;
+
+    function createAxesRenderer(glCtx) {
+      const vsSrc = `
+        attribute vec3 aPos;
+        attribute vec3 aColor;
+        uniform mat4 uProj;
+        uniform mat4 uView;
+        uniform mat4 uModel;
+        varying vec3 vColor;
+        void main() {
+          vColor = aColor;
+          gl_Position = uProj * uView * uModel * vec4(aPos, 1.0);
+        }
+      `;
+      const fsSrc = `
+        precision mediump float;
+        varying vec3 vColor;
+        void main() {
+          gl_FragColor = vec4(vColor, 1.0);
+        }
+      `;
+      function compile(type, src) {
+        const s = glCtx.createShader(type);
+        glCtx.shaderSource(s, src);
+        glCtx.compileShader(s);
+        return s;
+      }
+      const prog = glCtx.createProgram();
+      glCtx.attachShader(prog, compile(glCtx.VERTEX_SHADER, vsSrc));
+      glCtx.attachShader(prog, compile(glCtx.FRAGMENT_SHADER, fsSrc));
+      glCtx.linkProgram(prog);
+
+      const pos = [];
+      const col = [];
+      function pushTri(a, b, c, rgb) {
+        pos.push(...a, ...b, ...c);
+        col.push(...rgb, ...rgb, ...rgb);
+      }
+      function pushBox(x0, y0, z0, x1, y1, z1, rgb) {
+        const p = [
+          [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+          [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+        ];
+        const faces = [
+          [0,1,2,3], [4,5,6,7], [0,1,5,4],
+          [2,3,7,6], [0,3,7,4], [1,2,6,5],
+        ];
+        for (const [i, j, k, l] of faces) {
+          pushTri(p[i], p[j], p[k], rgb);
+          pushTri(p[i], p[k], p[l], rgb);
+        }
+      }
+      function pushTip(axis, len, tipLen, w, rgb) {
+        const tip = axis === 0 ? [len + tipLen, 0, 0]
+                  : axis === 1 ? [0, len + tipLen, 0]
+                               : [0, 0, len + tipLen];
+        const base = axis === 0
+          ? [[len,-w,-w], [len,w,-w], [len,w,w], [len,-w,w]]
+          : axis === 1
+          ? [[-w,len,-w], [w,len,-w], [w,len,w], [-w,len,w]]
+          : [[-w,-w,len], [w,-w,len], [w,w,len], [-w,w,len]];
+        for (let i = 0; i < 4; i++) {
+          pushTri(base[i], base[(i + 1) % 4], tip, rgb);
+        }
+        pushTri(base[0], base[1], base[2], rgb);
+        pushTri(base[0], base[2], base[3], rgb);
+      }
+      const len = 0.10, tipLen = 0.024, r = 0.0025, w = 0.007;
+      // Red = +X, Green = +Y, Blue = +Z
+      pushBox(0, -r, -r, len, r, r, [1.0, 0.2, 0.2]);
+      pushTip(0, len, tipLen, w, [1.0, 0.2, 0.2]);
+      pushBox(-r, 0, -r, r, len, r, [0.2, 1.0, 0.2]);
+      pushTip(1, len, tipLen, w, [0.2, 1.0, 0.2]);
+      pushBox(-r, -r, 0, r, r, len, [0.25, 0.55, 1.0]);
+      pushTip(2, len, tipLen, w, [0.25, 0.55, 1.0]);
+      // Small white origin cube
+      pushBox(-0.005, -0.005, -0.005, 0.005, 0.005, 0.005, [1.0, 1.0, 1.0]);
+
+      const posBuf = glCtx.createBuffer();
+      glCtx.bindBuffer(glCtx.ARRAY_BUFFER, posBuf);
+      glCtx.bufferData(glCtx.ARRAY_BUFFER, new Float32Array(pos), glCtx.STATIC_DRAW);
+
+      const colBuf = glCtx.createBuffer();
+      glCtx.bindBuffer(glCtx.ARRAY_BUFFER, colBuf);
+      glCtx.bufferData(glCtx.ARRAY_BUFFER, new Float32Array(col), glCtx.STATIC_DRAW);
+
+      return {
+        prog,
+        posBuf,
+        colBuf,
+        count: pos.length / 3,
+        aPos: glCtx.getAttribLocation(prog, 'aPos'),
+        aColor: glCtx.getAttribLocation(prog, 'aColor'),
+        uProj: glCtx.getUniformLocation(prog, 'uProj'),
+        uView: glCtx.getUniformLocation(prog, 'uView'),
+        uModel: glCtx.getUniformLocation(prog, 'uModel'),
+      };
+    }
+
+    function drawControllerAxes(viewerPose, layer, modelMatrices) {
+      if (!viewerPose || !axesRenderer || modelMatrices.length === 0) return;
+      gl.enable(gl.DEPTH_TEST);
+      gl.useProgram(axesRenderer.prog);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, axesRenderer.posBuf);
+      gl.enableVertexAttribArray(axesRenderer.aPos);
+      gl.vertexAttribPointer(axesRenderer.aPos, 3, gl.FLOAT, false, 0, 0);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, axesRenderer.colBuf);
+      gl.enableVertexAttribArray(axesRenderer.aColor);
+      gl.vertexAttribPointer(axesRenderer.aColor, 3, gl.FLOAT, false, 0, 0);
+
+      for (const view of viewerPose.views) {
+        const vp = layer.getViewport(view);
+        gl.viewport(vp.x, vp.y, vp.width, vp.height);
+        gl.uniformMatrix4fv(axesRenderer.uProj, false, view.projectionMatrix);
+        gl.uniformMatrix4fv(axesRenderer.uView, false, view.transform.inverse.matrix);
+        for (const m of modelMatrices) {
+          gl.uniformMatrix4fv(axesRenderer.uModel, false, m);
+          gl.drawArrays(gl.TRIANGLES, 0, axesRenderer.count);
+        }
+      }
+    }
+
+    function connectWS() {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/ws`);
+      ws.onopen = () => {
+        wsBadge.textContent = 'WS 已连接 Mac';
+        wsBadge.className = 'badge ok';
+      };
+      ws.onmessage = (ev) => {
+        try { serverSummary = JSON.parse(ev.data); } catch {}
+      };
+      ws.onclose = () => {
+        wsBadge.textContent = 'WS 重连中...';
+        wsBadge.className = 'badge warn';
+        setTimeout(connectWS, 1000);
+      };
+      ws.onerror = () => {
+        wsBadge.textContent = 'WS 错误';
+        wsBadge.className = 'badge err';
+      };
+    }
+
+    async function checkXR() {
+      if (!navigator.xr) {
+        xrBadge.textContent = '不支持 WebXR';
+        xrBadge.className = 'badge err';
+        return;
+      }
+      const [arOk, vrOk] = await Promise.all([
+        navigator.xr.isSessionSupported('immersive-ar').catch(() => false),
+        navigator.xr.isSessionSupported('immersive-vr').catch(() => false),
+      ]);
+      btnAr.disabled = !arOk;
+      btnVr.disabled = !vrOk;
+      xrBadge.textContent = (arOk || vrOk) ? 'WebXR 就绪' : '无可用 XR 会话';
+      xrBadge.className = (arOk || vrOk) ? 'badge ok' : 'badge err';
+    }
+
+    function poseToObj(pose) {
+      if (!pose) return null;
+      const p = pose.transform.position;
+      const q = pose.transform.orientation;
+      return { pos: [p.x, p.y, p.z], quat: [q.x, q.y, q.z, q.w] };
+    }
+
+    function fmt(arr, d = 3) {
+      return arr ? arr.map(n => Number(n).toFixed(d)).join(', ') : 'N/A';
+    }
+
+    async function startXR(mode) {
+      if (xrSession) return;
+      const init = {
+        optionalFeatures: mode === 'immersive-ar' ? ['local-floor', 'dom-overlay'] : ['local-floor'],
+      };
+      if (mode === 'immersive-ar') init.domOverlay = { root: overlayRoot };
+
+      try {
+        xrSession = await navigator.xr.requestSession(mode, init);
+      } catch {
+        xrSession = await navigator.xr.requestSession(mode, { optionalFeatures: ['local-floor'] });
+      }
+
+      if (mode === 'immersive-ar') document.body.classList.add('in-ar');
+      btnAr.style.display = 'none';
+      btnVr.style.display = 'none';
+      btnStop.style.display = 'block';
+      xrBadge.textContent = `采集中 (${mode})`;
+      xrBadge.className = 'badge ok';
+
+      const canvas = document.createElement('canvas');
+      gl = canvas.getContext('webgl2', { xrCompatible: true, alpha: true })
+        || canvas.getContext('webgl', { xrCompatible: true, alpha: true });
+      axesRenderer = createAxesRenderer(gl);
+      await xrSession.updateRenderState({ baseLayer: new XRWebGLLayer(xrSession, gl) });
+
+      try {
+        xrRefSpace = await xrSession.requestReferenceSpace('local-floor');
+      } catch {
+        xrRefSpace = await xrSession.requestReferenceSpace('local');
+      }
+
+      xrSession.addEventListener('end', () => {
+        xrSession = null;
+        xrRefSpace = null;
+        document.body.classList.remove('in-ar');
+        btnAr.style.display = 'block';
+        btnVr.style.display = 'block';
+        btnStop.style.display = 'none';
+        xrBadge.textContent = 'XR 已停止';
+        xrBadge.className = 'badge warn';
+      });
+
+      xrSession.requestAnimationFrame(onXRFrame);
+    }
+
+    function onXRFrame(time, frame) {
+      if (!xrSession) return;
+      xrSession.requestAnimationFrame(onXRFrame);
+
+      const layer = xrSession.renderState.baseLayer;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+      const viewerPose = frame.getViewerPose(xrRefSpace);
+      const payload = { ts: Date.now(), xrTime: time, head: poseToObj(viewerPose), controllers: {} };
+      const axisMatrices = [];
+
+      for (const source of xrSession.inputSources) {
+        if (source.handedness !== 'left' && source.handedness !== 'right') continue;
+        // Only accept real physical controllers with active 6DoF tracking (ignore bare-hand tracking).
+        if (source.hand || !source.gamepad) continue;
+        if (source.profiles && source.profiles.some(p => p.includes('hand'))) continue;
+        const gripPose = source.gripSpace ? frame.getPose(source.gripSpace, xrRefSpace) : null;
+        if (!gripPose || gripPose.emulatedPosition) continue;
+        axisMatrices.push(gripPose.transform.matrix);
+        const aimPose = source.targetRaySpace ? frame.getPose(source.targetRaySpace, xrRefSpace) : null;
+        const gp = source.gamepad;
+        payload.controllers[source.handedness] = {
+          grip: poseToObj(gripPose),
+          aim: poseToObj(aimPose),
+          axes: Array.from(gp.axes),
+          buttons: gp.buttons.map(b => ({ pressed: b.pressed, touched: b.touched, value: b.value })),
+        };
+      }
+
+      drawControllerAxes(viewerPose, layer, axisMatrices);
+
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
+
+      frameCount++;
+      const now = performance.now();
+      if (now - lastFpsTime >= 250) {
+        const hz = Math.round((frameCount * 1000) / (now - lastFpsTime));
+        fpsText.textContent = `${hz} Hz`;
+        frameCount = 0;
+        lastFpsTime = now;
+
+        const rSum = serverSummary?.right;
+        const lSum = serverSummary?.left;
+        const isActive = Boolean(rSum?.active || lSum?.active);
+        clutchBadge.textContent = isActive ? 'ACTIVE: 食指已按下，正在输出相对位姿' : 'IDLE: 松开状态（按住食指扳机输出）';
+        clutchBadge.className = isActive ? 'badge active' : 'badge warn';
+
+        const rTrig = payload.controllers.right?.buttons?.[0]?.value ?? 0;
+        const lTrig = payload.controllers.left?.buttons?.[0]?.value ?? 0;
+        const rCtrlPos = payload.controllers.right?.grip?.pos;
+        const lCtrlPos = payload.controllers.left?.grip?.pos;
+        const rq = rSum?.q_deg;
+        const rqStr = rq
+          ? `[${rq['shoulder_pan.pos'].toFixed(1)}, ${rq['shoulder_lift.pos'].toFixed(1)}, ${rq['elbow_flex.pos'].toFixed(1)}, ${rq['wrist_flex.pos'].toFixed(1)}, ${rq['wrist_yaw.pos'].toFixed(1)}, ${rq['wrist_roll.pos'].toFixed(1)} | g=${rq['gripper.pos'].toFixed(1)}]`
+          : 'N/A';
+        const fmtXYZ = (arr) => arr
+          ? `X=${Number(arr[0]).toFixed(4)} Y=${Number(arr[1]).toFixed(4)} Z=${Number(arr[2]).toFixed(4)} m`
+          : 'N/A (未拿起或未追踪)';
+        poseLog.textContent =
+          `Right [trigger=${rTrig.toFixed(2)} | ${rSum?.state ?? '-'}] (3D轴: 红=X 绿=Y 蓝=Z)\n` +
+          `  ctrl_xyz   : ${fmtXYZ(rCtrlPos)}\n` +
+          `  rel_pos (m): [${fmt(rSum?.rel_pos, 4)}] | rel_rpy (deg): [${fmt(rSum?.rel_rpy, 1)}]\n` +
+          `  b601_rs q  : ${rqStr}\n` +
+          `Left  [trigger=${lTrig.toFixed(2)} | ${lSum?.state ?? '-'}]\n` +
+          `  ctrl_xyz   : ${fmtXYZ(lCtrlPos)}\n` +
+          `  rel_pos (m): [${fmt(lSum?.rel_pos, 4)}] | rel_rpy (deg): [${fmt(lSum?.rel_rpy, 1)}]`;
+      }
+    }
+
+    btnAr.addEventListener('click', () => startXR('immersive-ar'));
+    btnVr.addEventListener('click', () => startXR('immersive-vr'));
+    btnStop.addEventListener('click', () => xrSession?.end());
+    connectWS();
+    checkXR();
+  </script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lerobot_teleoperator_quest3"
+version = "0.1.0"
+description = "Meta Quest 3 WebXR controller teleoperator plugin for LeRobot"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools.packages.find]
+include = ["lerobot_teleoperator_quest3*"]

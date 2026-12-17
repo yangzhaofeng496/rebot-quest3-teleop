@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+logs/
+dist/
+*.dmg
+*.zip
+*.jsonl
+*.csv
+!vendor/

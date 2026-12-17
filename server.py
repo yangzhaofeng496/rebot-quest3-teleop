@@ -1,0 +1,825 @@
+#!/usr/bin/env python3
+"""Quest 3 WebXR -> Robot Teleoperation Pose Server.
+
+Receives WebXR controller poses from Meta Quest 3 over WebSocket, applies
+clutch-relative pose mapping (inspired by Seeed-Projects/lerobot-teleoperator-rebot-vr),
+and outputs robot-ready teleoperation targets when the index trigger is pressed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import ctypes
+import json
+import math
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+import types
+from http import HTTPStatus
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
+
+from websockets.asyncio.server import ServerConnection, serve
+from websockets.datastructures import Headers
+from websockets.http11 import Request, Response
+
+from teleop_mapper import RelativePoseMapper, TeleopConfig
+
+try:
+    from rebot_ik import RebotSplitIKSession
+except Exception as _rebot_ik_import_err:  # pragma: no cover
+    RebotSplitIKSession = None
+    REBOT_IK_IMPORT_ERR = str(_rebot_ik_import_err)
+else:
+    REBOT_IK_IMPORT_ERR = ""
+
+HTML_PATH = Path(__file__).with_name("index.html")
+DASHBOARD_HTML_PATH = Path(__file__).with_name("dashboard.html")
+VENDOR_THREE_DIR = (Path(__file__).resolve().parent / "vendor" / "three").resolve()
+URDF_RS_DIR = (
+    Path(__file__).resolve().parent / "vendor" / "reBotArm_control_py" / "urdf" / "RS"
+).resolve()
+def _find_rebot_site_packages() -> Path | None:
+    env_sp = os.environ.get("REBOT_SITE_PACKAGES")
+    if env_sp and Path(env_sp).is_dir():
+        return Path(env_sp)
+    for base in (Path.home() / "miniconda3", Path.home() / "anaconda3", Path.home() / "mambaforge"):
+        for candidate in base.glob("envs/rebot/lib/python3.*/site-packages"):
+            if candidate.is_dir():
+                return candidate
+    return None
+
+
+def _find_rebot_vr_pkg_dir() -> Path:
+    here = Path(__file__).resolve().parent
+    vendored = here / "vendor" / "lerobot-teleoperator-rebot-vr" / "src" / "lerobot_teleoperator_rebot_vr"
+    if vendored.is_dir():
+        return vendored
+    return here.parent / "lerobot-teleoperator-rebot-vr" / "src" / "lerobot_teleoperator_rebot_vr"
+
+
+REBOT_SITE_PACKAGES = _find_rebot_site_packages()
+REBOT_VR_PKG_DIR = _find_rebot_vr_pkg_dir()
+
+LATEST_TELEOP: dict[str, Any] = {}
+ROBOT_UDP_TELEMETRY: dict[str, Any] = {}
+ROBOT_UDP_MONO: float = 0.0
+
+# XRoboToolkit V1 packet framing constants (compatible with lerobot-teleoperator-rebot-vr)
+V1_PACKET_HEAD = 0x3F
+V1_CMD_FUNCTION = 0x6D
+V1_PACKET_END = 0xA5
+
+
+def pack_v1_tracking(
+    payload: dict[str, Any],
+    *,
+    swap_trigger_grip: bool = False,
+    suppress_controls: dict[str, bool] | None = None,
+) -> bytes:
+    """Encode WebXR payload into an XRoboToolkit V1 TCP packet."""
+    ts_ns = int(payload.get("ts", 0)) * 1_000_000
+    controllers_out: dict[str, Any] = {}
+    for side in ("left", "right"):
+        ctrl = (payload.get("controllers") or {}).get(side)
+        if not isinstance(ctrl, dict) or not isinstance(ctrl.get("grip"), dict):
+            continue
+        pos = ctrl["grip"]["pos"]
+        quat = ctrl["grip"]["quat"]
+        btns = ctrl.get("buttons") or []
+        trig = float(btns[0]["value"]) if len(btns) > 0 else 0.0
+        grip = float(btns[1]["value"]) if len(btns) > 1 else 0.0
+        if swap_trigger_grip:
+            grip, trig = trig, grip
+        primary = bool(btns[4]["pressed"]) if len(btns) > 4 else False
+        secondary = bool(btns[5]["pressed"]) if len(btns) > 5 else False
+        if suppress_controls and suppress_controls.get(side, False):
+            grip = 0.0
+            trig = 0.0
+            primary = False
+            secondary = False
+        controllers_out[side] = {
+            "pose": ",".join(f"{float(v):.6f}" for v in (*pos, *quat)),
+            "grip": grip,
+            "trigger": trig,
+            "primaryButton": primary,
+            "secondaryButton": secondary,
+        }
+
+    inner = json.dumps({"timeStampNs": ts_ns, "Controller": controllers_out})
+    outer = json.dumps({"functionName": "Tracking", "value": inner}).encode("utf-8")
+    return b"".join(
+        (
+            struct.pack("<BBi", V1_PACKET_HEAD, V1_CMD_FUNCTION, len(outer)),
+            outer,
+            struct.pack("<qB", int(time.time() * 1000), V1_PACKET_END),
+        )
+    )
+
+
+class V1TcpForwarder:
+    """Non-blocking best-effort TCP client sending XRoboToolkit V1 packets."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        swap_trigger_grip: bool,
+        wakeup_holdoff_s: float = 0.5,
+        absent_reset_s: float = 0.3,
+    ) -> None:
+        self.address = (host, port)
+        self.swap_trigger_grip = swap_trigger_grip
+        self.wakeup_holdoff_s = float(wakeup_holdoff_s)
+        self.absent_reset_s = float(absent_reset_s)
+        self._sock: socket.socket | None = None
+        self._last_attempt = 0.0
+        self._side_guard: dict[str, dict[str, Any]] = {}
+
+    def _compute_suppressions(
+        self, payload: dict[str, Any], now: float
+    ) -> dict[str, bool]:
+        suppressed: dict[str, bool] = {}
+        controllers = payload.get("controllers") or {}
+        for side in ("left", "right"):
+            ctrl = controllers.get(side)
+            has_pose = isinstance(ctrl, dict) and isinstance(ctrl.get("grip"), dict)
+            state = self._side_guard.get(side)
+            if not has_pose:
+                suppressed[side] = True
+                continue
+            if state is None or (now - state["last_seen"]) > self.absent_reset_s:
+                state = {
+                    "last_seen": now,
+                    "ready_at": now + self.wakeup_holdoff_s,
+                    "require_release": True,
+                }
+                self._side_guard[side] = state
+            else:
+                state["last_seen"] = now
+            btns = ctrl.get("buttons") or []
+            trig = float(btns[0]["value"]) if len(btns) > 0 else 0.0
+            grip = float(btns[1]["value"]) if len(btns) > 1 else 0.0
+            if now < state["ready_at"]:
+                suppressed[side] = True
+                continue
+            if state["require_release"]:
+                if trig <= 0.2 and grip <= 0.2:
+                    state["require_release"] = False
+                    suppressed[side] = False
+                else:
+                    suppressed[side] = True
+            else:
+                suppressed[side] = False
+        return suppressed
+
+    def send(self, payload: dict[str, Any]) -> None:
+        now = time.monotonic()
+        if self._sock is None:
+            if now - self._last_attempt < 1.0:
+                return
+            self._last_attempt = now
+            try:
+                sock = socket.create_connection(self.address, timeout=0.2)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.setblocking(False)
+                self._sock = sock
+                print(f"[V1] Connected to {self.address[0]}:{self.address[1]}", flush=True)
+            except OSError:
+                return
+        try:
+            suppressed = self._compute_suppressions(payload, now)
+            self._sock.sendall(
+                pack_v1_tracking(
+                    payload,
+                    swap_trigger_grip=self.swap_trigger_grip,
+                    suppress_controls=suppressed,
+                )
+            )
+        except OSError:
+            self.close()
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+
+class DirectCanReader:
+    """Optional read-only B601-RS CAN angle poller used when runtime is offline."""
+
+    def __init__(self, port: str = "can0", hz: float = 15.0) -> None:
+        self.port = port
+        self.hz = hz
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.active = False
+        self.error = ""
+        self.latest: dict[str, Any] = {}
+
+    def _load_rs_connection(self):
+        pcbusb = Path("/usr/local/lib/libPCBUSB.dylib")
+        if pcbusb.exists():
+            try:
+                ctypes.CDLL(str(pcbusb))
+            except OSError:
+                pass
+        if REBOT_SITE_PACKAGES is not None and REBOT_SITE_PACKAGES.is_dir() and str(REBOT_SITE_PACKAGES) not in sys.path:
+            sys.path.append(str(REBOT_SITE_PACKAGES))
+        if "lerobot_teleoperator_rebot_vr" not in sys.modules:
+            pkg = types.ModuleType("lerobot_teleoperator_rebot_vr")
+            pkg.__path__ = [str(REBOT_VR_PKG_DIR)]
+            sys.modules["lerobot_teleoperator_rebot_vr"] = pkg
+        if "lerobot_teleoperator_rebot_vr.hardware" not in sys.modules:
+            hw = types.ModuleType("lerobot_teleoperator_rebot_vr.hardware")
+            hw.__path__ = [str(REBOT_VR_PKG_DIR / "hardware")]
+            sys.modules["lerobot_teleoperator_rebot_vr.hardware"] = hw
+        from lerobot_teleoperator_rebot_vr.hardware.rs import RSConnection
+
+        return RSConnection
+
+    def start(self) -> tuple[bool, str]:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return True, "already running"
+            if (time.monotonic() - ROBOT_UDP_MONO) < 1.0 and ROBOT_UDP_TELEMETRY.get("connected", False):
+                return False, "控制程序正在运行并推送实时流，无需直连 CAN"
+            self._stop.clear()
+            self.error = ""
+            self.active = True
+            self._thread = threading.Thread(
+                target=self._run, name="can-direct-poller", daemon=True
+            )
+            self._thread.start()
+            return True, "started"
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop.set()
+            th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=2.0)
+        with self._lock:
+            self.active = False
+            self._thread = None
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "active": self.active,
+                "error": self.error,
+                "latest": dict(self.latest) if self.latest else {},
+            }
+
+    def _run(self) -> None:
+        conn = None
+        try:
+            RSConnection = self._load_rs_connection()
+            conn = RSConnection(self.port)
+            conn.open()
+            motor_names = list(conn.motors.keys())
+            period = 1.0 / max(1.0, self.hz)
+            while not self._stop.is_set():
+                t0 = time.monotonic()
+                angles_deg = []
+                for name in motor_names:
+                    rad, _, _ = conn.read_position(name, 80)
+                    angles_deg.append(round(math.degrees(rad), 3))
+                payload = {
+                    "connected": True,
+                    "ts": time.time(),
+                    "source": "can_direct",
+                    "robot_model": "b601_rs",
+                    "state": "can_readonly",
+                    "torque_disabled": True,
+                    "feedback_valid": True,
+                    "tracking": False,
+                    "loop_hz": round(1.0 / max(1e-3, time.monotonic() - t0), 1),
+                    "actual_deg": angles_deg,
+                    "target_deg": angles_deg,
+                    "command_deg": angles_deg,
+                }
+                with self._lock:
+                    self.latest = payload
+                    self.error = ""
+                remain = period - (time.monotonic() - t0)
+                if remain > 0:
+                    self._stop.wait(remain)
+        except Exception as exc:
+            with self._lock:
+                self.error = str(exc)
+                self.active = False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            with self._lock:
+                self.active = False
+
+
+CAN_READER = DirectCanReader()
+
+
+class _RobotTelemetryProtocol(asyncio.DatagramProtocol):
+    """Receive non-blocking localhost UDP robot state from run_rebot_vr_rs.py."""
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        global ROBOT_UDP_TELEMETRY, ROBOT_UDP_MONO
+        try:
+            parsed = json.loads(data.decode("utf-8"))
+        except Exception:
+            return
+        if isinstance(parsed, dict):
+            ROBOT_UDP_TELEMETRY = parsed
+            ROBOT_UDP_MONO = time.monotonic()
+
+
+def _current_dashboard_snapshot() -> dict[str, Any]:
+    now_mono = time.monotonic()
+    can_snap = CAN_READER.snapshot()
+    if (now_mono - ROBOT_UDP_MONO) < 1.0 and ROBOT_UDP_TELEMETRY:
+        robot = dict(ROBOT_UDP_TELEMETRY)
+    elif can_snap["active"] and can_snap["latest"]:
+        robot = dict(can_snap["latest"])
+    else:
+        robot = {
+            "connected": False,
+            "source": "offline",
+            "state": "offline",
+            "torque_disabled": False,
+            "feedback_valid": False,
+        }
+    return {
+        "ts": time.time(),
+        "robot": robot,
+        "vr": LATEST_TELEOP.get("hands") or {},
+        "can_poll": {
+            "active": can_snap["active"],
+            "error": can_snap["error"],
+        },
+    }
+
+
+def _serve_safe_static(base_dir: Path, rel_path: str) -> Response:
+    clean_rel = unquote(rel_path).lstrip("/")
+    target = (base_dir / clean_rel).resolve()
+    if not target.is_relative_to(base_dir) or not target.is_file():
+        return build_http_response(HTTPStatus.NOT_FOUND, "text/plain", b"Not Found")
+    suffix = target.suffix.lower()
+    ctype = {
+        ".js": "application/javascript; charset=utf-8",
+        ".mjs": "application/javascript; charset=utf-8",
+        ".urdf": "application/xml; charset=utf-8",
+        ".xml": "application/xml; charset=utf-8",
+        ".stl": "application/octet-stream",
+        ".html": "text/html; charset=utf-8",
+        ".css": "text/css; charset=utf-8",
+        ".json": "application/json; charset=utf-8",
+    }.get(suffix, "application/octet-stream")
+    return build_http_response(HTTPStatus.OK, ctype, target.read_bytes())
+
+
+def build_http_response(
+    status: HTTPStatus, content_type: str, body: bytes
+) -> Response:
+    headers = Headers(
+        [
+            ("Content-Type", content_type),
+            ("Content-Length", str(len(body))),
+            ("Cache-Control", "no-store"),
+        ]
+    )
+    return Response(status.value, status.phrase, headers, body)
+
+
+async def process_http(
+    connection: ServerConnection, request: Request
+) -> Response | None:
+    path = request.path.split("?", 1)[0]
+    if path in ("/ws", "/sub", "/dashboard_ws"):
+        return None
+    if path in ("/", "/index.html"):
+        return build_http_response(
+            HTTPStatus.OK,
+            "text/html; charset=utf-8",
+            HTML_PATH.read_bytes(),
+        )
+    if path in ("/dashboard", "/monitor", "/ui"):
+        if not DASHBOARD_HTML_PATH.is_file():
+            return build_http_response(HTTPStatus.NOT_FOUND, "text/plain", b"dashboard.html missing")
+        return build_http_response(
+            HTTPStatus.OK,
+            "text/html; charset=utf-8",
+            DASHBOARD_HTML_PATH.read_bytes(),
+        )
+    if path.startswith("/vendor/three/"):
+        return _serve_safe_static(VENDOR_THREE_DIR, path.removeprefix("/vendor/three/"))
+    if path.startswith("/urdf/RS/"):
+        return _serve_safe_static(URDF_RS_DIR, path.removeprefix("/urdf/RS/"))
+    if path == "/api/status":
+        payload = json.dumps(_current_dashboard_snapshot(), ensure_ascii=False).encode("utf-8")
+        return build_http_response(
+            HTTPStatus.OK,
+            "application/json; charset=utf-8",
+            payload,
+        )
+    if path == "/api/can/start":
+        ok, msg = CAN_READER.start()
+        body = json.dumps({"ok": ok, "message": msg, "can_poll": CAN_READER.snapshot()}, ensure_ascii=False).encode("utf-8")
+        return build_http_response(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, "application/json; charset=utf-8", body)
+    if path == "/api/can/stop":
+        CAN_READER.stop()
+        body = json.dumps({"ok": True, "message": "stopped", "can_poll": CAN_READER.snapshot()}, ensure_ascii=False).encode("utf-8")
+        return build_http_response(HTTPStatus.OK, "application/json; charset=utf-8", body)
+    if path == "/latest":
+        payload = json.dumps(LATEST_TELEOP, ensure_ascii=False).encode("utf-8")
+        return build_http_response(
+            HTTPStatus.OK,
+            "application/json; charset=utf-8",
+            payload,
+        )
+    return build_http_response(HTTPStatus.NOT_FOUND, "text/plain", b"Not Found")
+
+
+def format_hand_line(out: dict[str, Any]) -> str:
+    state = out["state"].upper()
+    rel = out["relative_pose"]
+    p = rel["pos_m"]
+    rpy = rel["rpy_deg"]
+    grip = out["gripper"]["value"]
+    ik = out.get("rebot_ik")
+    if isinstance(ik, dict) and isinstance(ik.get("joint_action_deg"), dict):
+        j = ik["joint_action_deg"]
+        q_str = (
+            f"q_deg=[{j['shoulder_pan.pos']:+.1f},{j['shoulder_lift.pos']:+.1f},"
+            f"{j['elbow_flex.pos']:+.1f},{j['wrist_flex.pos']:+.1f},"
+            f"{j['wrist_yaw.pos']:+.1f},{j['wrist_roll.pos']:+.1f}|g={j['gripper.pos']:+.1f}]"
+        )
+        return (
+            f"[{out['hand']}:{state}] "
+            f"rel_pos=({p[0]:+.4f},{p[1]:+.4f},{p[2]:+.4f})m "
+            f"rel_rpy=({rpy[0]:+.1f},{rpy[1]:+.1f},{rpy[2]:+.1f})deg | "
+            f"{q_str}"
+        )
+    cp = (out.get("controller_pose") or {}).get("xr_pos_m") or [0.0, 0.0, 0.0]
+    cw = (out.get("controller_pose") or {}).get("world_pos_m") or [0.0, 0.0, 0.0]
+    ee = out["ee_target_pose"]
+    ep = ee["pos_m"]
+    return (
+        f"[{out['hand']}:{state}] "
+        f"ctrl_xr=(X={cp[0]:+.4f},Y={cp[1]:+.4f},Z={cp[2]:+.4f})m "
+        f"ctrl_world=(X={cw[0]:+.4f},Y={cw[1]:+.4f},Z={cw[2]:+.4f})m | "
+        f"rel_pos=({p[0]:+.4f},{p[1]:+.4f},{p[2]:+.4f})m "
+        f"rel_rpy=({rpy[0]:+.1f},{rpy[1]:+.1f},{rpy[2]:+.1f})deg | "
+        f"ee_pos=({ep[0]:+.4f},{ep[1]:+.4f},{ep[2]:+.4f})m "
+        f"gripper={grip:.2f}"
+    )
+
+
+def parse_host_port(spec: str) -> tuple[str, int]:
+    host, port_s = spec.rsplit(":", 1)
+    return host, int(port_s)
+
+
+async def run_server(args: argparse.Namespace) -> None:
+    global LATEST_TELEOP
+
+    def make_mapper(side: str) -> RelativePoseMapper:
+        return RelativePoseMapper(
+            TeleopConfig(
+                hand=side,
+                clutch_button=args.clutch,
+                press_threshold=args.press_threshold,
+                release_threshold=args.release_threshold,
+                position_scale=args.pos_scale,
+                orientation_scale=args.rot_scale,
+                position_filter_hz=args.pos_filter_hz,
+                orientation_filter_hz=args.rot_filter_hz,
+                accumulate_ee=not args.no_accumulate,
+            )
+        )
+
+    mappers = {"left": make_mapper("left"), "right": make_mapper("right")}
+    active_sides = ("left", "right") if args.hand == "both" else (args.hand,)
+
+    ik_sessions: dict[str, Any] = {}
+    if not args.no_rebot_ik:
+        if RebotSplitIKSession is None:
+            print(f"[IK] Disabled (rebot_ik unavailable: {REBOT_IK_IMPORT_ERR})", flush=True)
+        else:
+            try:
+                for side in active_sides:
+                    ik_sessions[side] = RebotSplitIKSession(
+                        hand=side,
+                        robot_model=args.robot_model,
+                        clutch_button=args.clutch,
+                        press_threshold=args.press_threshold,
+                        release_threshold=args.release_threshold,
+                        position_scale=args.pos_scale,
+                        orientation_scale=args.rot_scale,
+                    )
+                print(
+                    f"[IK] Enabled lerobot-teleoperator-rebot-vr SplitIK "
+                    f"(model={args.robot_model}, sides={','.join(active_sides)})",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[IK] Failed to initialize rebot-vr SplitIK ({exc})", flush=True)
+                for sess in ik_sessions.values():
+                    sess.close()
+                ik_sessions.clear()
+
+    udp_sock: socket.socket | None = None
+    udp_target: tuple[str, int] | None = None
+    if args.udp_out:
+        udp_target = parse_host_port(args.udp_out)
+        udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    v1_forwarder: V1TcpForwarder | None = None
+    if args.v1_forward:
+        v1_host, v1_port = parse_host_port(args.v1_forward)
+        v1_forwarder = V1TcpForwarder(
+            v1_host, v1_port, swap_trigger_grip=args.v1_swap_trigger_grip
+        )
+
+    record_file = args.record.open("a", encoding="utf-8") if args.record else None
+    subscribers: set[ServerConnection] = set()
+    tcp_writers: set[asyncio.StreamWriter] = set()
+    min_interval = 1.0 / args.print_hz if args.print_hz > 0 else 0.0
+    last_print = 0.0
+    last_feedback = 0.0
+    prev_states: dict[str, str] = {}
+
+    async def handle_tcp_client(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        tcp_writers.add(writer)
+        peer = writer.get_extra_info("peername")
+        print(f"[TCP] Teleop client connected: {peer}", flush=True)
+        try:
+            await reader.read(1)
+        except Exception:
+            pass
+        finally:
+            tcp_writers.discard(writer)
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    def broadcast_tcp_line(line_bytes: bytes) -> None:
+        if not tcp_writers:
+            return
+        dead: list[asyncio.StreamWriter] = []
+        for writer in list(tcp_writers):
+            try:
+                writer.write(line_bytes)
+            except Exception:
+                dead.append(writer)
+        for writer in dead:
+            tcp_writers.discard(writer)
+
+    async def broadcast_subscribers(text: str) -> None:
+        if not subscribers:
+            return
+        dead: list[ServerConnection] = []
+        for sub in list(subscribers):
+            try:
+                await sub.send(text)
+            except Exception:
+                dead.append(sub)
+        for sub in dead:
+            subscribers.discard(sub)
+
+    async def ws_handler(ws: ServerConnection) -> None:
+        nonlocal last_print, last_feedback
+        global LATEST_TELEOP
+
+        ws_path = ws.request.path.split("?", 1)[0] if ws.request else ""
+        if ws_path == "/dashboard_ws":
+            print(f"[DASHBOARD] Monitor connected: {ws.remote_address}", flush=True)
+            try:
+                while True:
+                    await ws.send(json.dumps(_current_dashboard_snapshot(), ensure_ascii=False))
+                    await asyncio.sleep(1.0 / 30.0)
+            except Exception:
+                pass
+            return
+
+        if ws_path == "/sub":
+            subscribers.add(ws)
+            print(f"[SUB] Teleop subscriber connected: {ws.remote_address}", flush=True)
+            try:
+                await ws.wait_closed()
+            finally:
+                subscribers.discard(ws)
+            return
+
+        print(f"[WS] Quest 3 connected from {ws.remote_address}", flush=True)
+        try:
+            async for message in ws:
+                recv_ns = time.monotonic_ns()
+                payload = json.loads(message)
+                payload["received_monotonic_ns"] = recv_ns
+
+                if v1_forwarder is not None:
+                    v1_forwarder.send(payload)
+
+                hands_out: dict[str, Any] = {}
+                for side in ("left", "right"):
+                    hand_entry = mappers[side].update(payload, now_ns=recv_ns)
+                    if side in ik_sessions:
+                        hand_entry["rebot_ik"] = ik_sessions[side].update(
+                            payload, now_ns=recv_ns
+                        )
+                    hands_out[side] = hand_entry
+
+                teleop_packet: dict[str, Any] = {
+                    "timestamp_ns": recv_ns,
+                    "coordinate_frame": "robot_base (X=forward, Y=left, Z=up)",
+                    "clutch_button": args.clutch,
+                    "hands": hands_out,
+                }
+                LATEST_TELEOP = teleop_packet
+                encoded = json.dumps(teleop_packet, ensure_ascii=False)
+
+                if udp_sock is not None and udp_target is not None:
+                    udp_sock.sendto(encoded.encode("utf-8"), udp_target)
+
+                broadcast_tcp_line((encoded + "\n").encode("utf-8"))
+                await broadcast_subscribers(encoded)
+
+                any_active = any(
+                    teleop_packet["hands"][s]["active"] for s in active_sides
+                )
+                if record_file is not None and (not args.only_active or any_active):
+                    record_file.write(encoded + "\n")
+                    record_file.flush()
+
+                now = time.monotonic()
+                state_changed = any(
+                    prev_states.get(s) != teleop_packet["hands"][s]["state"]
+                    for s in active_sides
+                )
+                for s in active_sides:
+                    prev_states[s] = teleop_packet["hands"][s]["state"]
+
+                if state_changed or (
+                    now - last_print >= min_interval and (not args.only_active or any_active)
+                ):
+                    last_print = now
+                    if args.raw_json:
+                        print(encoded, flush=True)
+                    else:
+                        lines = [
+                            format_hand_line(teleop_packet["hands"][s])
+                            for s in active_sides
+                        ]
+                        print(" || ".join(lines), flush=True)
+
+                if now - last_feedback >= 0.1:
+                    last_feedback = now
+                    summary = {
+                        side: {
+                            "state": teleop_packet["hands"][side]["state"],
+                            "active": teleop_packet["hands"][side]["active"],
+                            "rel_pos": teleop_packet["hands"][side]["relative_pose"]["pos_m"],
+                            "rel_rpy": teleop_packet["hands"][side]["relative_pose"]["rpy_deg"],
+                            "ee_pos": teleop_packet["hands"][side]["ee_target_pose"]["pos_m"],
+                            "q_deg": (teleop_packet["hands"][side].get("rebot_ik") or {}).get("joint_action_deg"),
+                        }
+                        for side in ("left", "right")
+                    }
+                    await ws.send(json.dumps(summary))
+        except Exception as exc:
+            print(f"[WS] Disconnected ({exc})", flush=True)
+
+    tcp_server = None
+    if args.tcp_port > 0:
+        tcp_server = await asyncio.start_server(handle_tcp_client, args.host, args.tcp_port)
+
+    loop = asyncio.get_running_loop()
+    robot_udp_transport, _ = await loop.create_datagram_endpoint(
+        _RobotTelemetryProtocol,
+        local_addr=("127.0.0.1", args.robot_udp_port),
+    )
+
+    try:
+        async with serve(ws_handler, args.host, args.port, process_request=process_http):
+            print(
+                f"Quest 3 Teleop Server listening on http://{args.host}:{args.port}\n"
+                f"  - Web Dashboard: http://{args.host}:{args.port}/dashboard\n"
+                f"  - Hand: {args.hand}, Clutch: {args.clutch} "
+                f"(press>={args.press_threshold}, release<={args.release_threshold})\n"
+                f"  - HTTP latest JSON: http://{args.host}:{args.port}/latest\n"
+                f"  - WebSocket stream: ws://{args.host}:{args.port}/sub\n"
+                f"  - TCP JSONL stream: {args.host}:{args.tcp_port if args.tcp_port > 0 else 'disabled'}",
+                flush=True,
+            )
+            await asyncio.Future()
+    finally:
+        CAN_READER.stop()
+        robot_udp_transport.close()
+        for sess in ik_sessions.values():
+            sess.close()
+        if tcp_server is not None:
+            tcp_server.close()
+            await tcp_server.wait_closed()
+        if record_file is not None:
+            record_file.close()
+        if udp_sock is not None:
+            udp_sock.close()
+        if v1_forwarder is not None:
+            v1_forwarder.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--tcp-port",
+        type=int,
+        default=8766,
+        help="TCP JSON-lines stream port for LeRobot Quest3Teleop (0 to disable)",
+    )
+    parser.add_argument("--hand", choices=("left", "right", "both"), default="right")
+    parser.add_argument(
+        "--clutch",
+        choices=("trigger", "grip"),
+        default="trigger",
+        help="Button that engages relative pose output (default: trigger = index finger)",
+    )
+    parser.add_argument("--press-threshold", type=float, default=0.60)
+    parser.add_argument("--release-threshold", type=float, default=0.45)
+    parser.add_argument("--pos-scale", type=float, default=1.0)
+    parser.add_argument("--rot-scale", type=float, default=1.0)
+    parser.add_argument("--pos-filter-hz", type=float, default=0.0)
+    parser.add_argument("--rot-filter-hz", type=float, default=0.0)
+    parser.add_argument(
+        "--no-accumulate",
+        action="store_true",
+        help="Reset ee_target_pose to origin on clutch release instead of holding",
+    )
+    parser.add_argument(
+        "--only-active",
+        action="store_true",
+        help="Only print/record frames while clutch is pressed",
+    )
+    parser.add_argument("--print-hz", type=float, default=10.0)
+    parser.add_argument("--record", type=Path, default=None)
+    parser.add_argument("--raw-json", action="store_true")
+    parser.add_argument(
+        "--udp-out",
+        default=None,
+        help="Optional host:port to stream teleop JSON over UDP",
+    )
+    parser.add_argument(
+        "--v1-forward",
+        default=None,
+        help="Optional host:port (e.g. 127.0.0.1:63901) for lerobot-teleoperator-rebot-vr",
+    )
+    parser.add_argument(
+        "--v1-swap-trigger-grip",
+        action="store_true",
+        help="Map Quest index trigger -> V1 grip so rebot-vr clutch uses index trigger",
+    )
+    parser.add_argument(
+        "--robot-model",
+        choices=("b601_dm", "b601_rs"),
+        default="b601_rs",
+        help="reBot B601 kinematic model for lerobot-teleoperator-rebot-vr SplitIK",
+    )
+    parser.add_argument(
+        "--robot-udp-port",
+        type=int,
+        default=8767,
+        help="Local UDP port receiving live robot joint angles from run_rebot_vr_rs.py",
+    )
+    parser.add_argument(
+        "--no-rebot-ik",
+        action="store_true",
+        help="Disable built-in rebot-vr SplitIK joint angle solving",
+    )
+    args = parser.parse_args()
+    try:
+        asyncio.run(run_server(args))
+    except KeyboardInterrupt:
+        print("\nStopped.")
+
+
+if __name__ == "__main__":
+    main()
