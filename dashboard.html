@@ -1174,7 +1174,8 @@
           errBanner.classList.remove('show');
         }
       } catch (err) {
-        errBanner.textContent = `检查更新失败: ${err.message}`;
+        const msg = String(err?.message || err || '');
+        errBanner.textContent = msg.startsWith('检查更新失败') ? msg : `检查更新失败: ${msg}`;
         errBanner.classList.add('show');
       } finally {
         btnCheckUpdate.disabled = false;

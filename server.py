@@ -670,6 +670,47 @@ class _UpdateManager:
         with self._lock:
             return dict(self._state)
 
+    def _fetch_latest_release_via_web(self) -> dict[str, Any]:
+        """Fallback when api.github.com hits unauthenticated 60/hr rate limit."""
+        latest_url = f"https://github.com/{GITHUB_REPO}/releases/latest"
+        req = UrlRequest(latest_url, headers={"User-Agent": "Mozilla/5.0 ReBot-Teleop"})
+        with urlopen(req, timeout=8.0) as resp:
+            final_url = resp.geturl()
+        m = re.search(r"/releases/tag/([^/?#]+)", final_url)
+        if not m:
+            raise RuntimeError(f"无法从 {final_url} 解析最新版本号")
+        tag = unquote(m.group(1)).strip()
+        assets: list[dict[str, str]] = []
+        try:
+            exp_url = f"https://github.com/{GITHUB_REPO}/releases/expanded_assets/{tag}"
+            exp_req = UrlRequest(exp_url, headers={"User-Agent": "Mozilla/5.0 ReBot-Teleop"})
+            with urlopen(exp_req, timeout=8.0) as exp_resp:
+                html = exp_resp.read().decode("utf-8", errors="replace")
+            for href in re.findall(rf'href="(/{re.escape(GITHUB_REPO)}/releases/download/[^"]+)"', html):
+                name = unquote(href.rsplit("/", 1)[-1])
+                assets.append({
+                    "name": name,
+                    "browser_download_url": f"https://github.com{href}",
+                })
+        except Exception:
+            pass
+        if not assets:
+            assets = [
+                {
+                    "name": "ReBot-Teleop-macOS.zip",
+                    "browser_download_url": f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/ReBot-Teleop-macOS.zip",
+                },
+                {
+                    "name": "ReBot-Teleop-macOS-AppleSilicon-arm64.dmg",
+                    "browser_download_url": f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/ReBot-Teleop-macOS-AppleSilicon-arm64.dmg",
+                },
+            ]
+        return {
+            "tag_name": tag,
+            "html_url": f"https://github.com/{GITHUB_REPO}/releases/tag/{tag}",
+            "assets": assets,
+        }
+
     def check(self) -> tuple[bool, dict[str, Any]]:
         with self._lock:
             self._state["status"] = "checking"
@@ -679,11 +720,14 @@ class _UpdateManager:
             req = UrlRequest(api_url, headers={"User-Agent": "ReBot-Teleop", "Accept": "application/vnd.github+json"})
             with urlopen(req, timeout=6.0) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-        except Exception as exc:
-            with self._lock:
-                self._state["status"] = "error"
-                self._state["message"] = f"检查更新失败: {exc}"
-                return False, dict(self._state)
+        except Exception as api_exc:
+            try:
+                data = self._fetch_latest_release_via_web()
+            except Exception as web_exc:
+                with self._lock:
+                    self._state["status"] = "error"
+                    self._state["message"] = f"检查更新失败: {api_exc} / {web_exc}"
+                    return False, dict(self._state)
 
         tag = str(data.get("tag_name") or "").strip()
         latest = tag.lstrip("vV")
