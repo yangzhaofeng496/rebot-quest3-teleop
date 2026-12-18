@@ -377,6 +377,9 @@ def build_parser(description: str | None = None) -> argparse.ArgumentParser:
         ),
     )
     runtime.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING"), default="INFO")
+    runtime.add_argument("--telemetry-host", default="127.0.0.1", help="dashboard host for UDP telemetry")
+    runtime.add_argument("--telemetry-port", type=int, default=8767, help="dashboard UDP telemetry port")
+    runtime.add_argument("--speed-port", type=int, default=8768, help="UDP listen port for live speed scaling")
     return parser
 
 

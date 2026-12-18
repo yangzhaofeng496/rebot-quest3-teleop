@@ -643,8 +643,16 @@ def _run_arm(args, *, session=None, arm_id=None, observer=None) -> None:
     torque_disabled = False
     b_toggle = _SecondaryDoubleClickTracker()
     next_disabled_status_s = 0.0
-    telemetry_pub = _RobotTelemetryPublisher()
-    speed_scaler = _RuntimeSpeedScaler(arm_controller, robot_io)
+    telemetry_pub = _RobotTelemetryPublisher(
+        host=str(getattr(args, "telemetry_host", "127.0.0.1") or "127.0.0.1"),
+        port=int(getattr(args, "telemetry_port", 8767)),
+    )
+    speed_scaler = _RuntimeSpeedScaler(
+        arm_controller,
+        robot_io,
+        host="0.0.0.0",
+        port=int(getattr(args, "speed_port", 8768)),
+    )
     print("Exit torque policy: " + ("disable motors; support the arm before exit."
           if args.disable_torque_on_disconnect else
           "retain motor torque; support the arm before explicitly disabling power."))

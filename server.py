@@ -152,6 +152,14 @@ class V1TcpForwarder:
         self._last_attempt = 0.0
         self._side_guard: dict[str, dict[str, Any]] = {}
 
+    def set_target(self, host: str, port: int) -> None:
+        new_addr = (str(host).strip(), int(port))
+        if new_addr != self.address:
+            self.address = new_addr
+            self.close()
+            self._last_attempt = 0.0
+            self._side_guard.clear()
+
     def _compute_suppressions(
         self, payload: dict[str, Any], now: float
     ) -> dict[str, bool]:
@@ -884,6 +892,121 @@ UPDATE_MANAGER = _UpdateManager()
 SPEED_STATE: dict[str, float] = {"arm_scale": 1.0, "gripper_scale": 1.0}
 _LAST_SPEED_SYNC_MONO: float = 0.0
 _SPEED_SOCK = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+_ACTIVE_V1_FORWARDER: V1TcpForwarder | None = None
+
+
+def _config_file_path() -> Path:
+    root = _writable_session_root().parent
+    root.mkdir(parents=True, exist_ok=True)
+    return root / "config.json"
+
+
+def _load_robot_host() -> str:
+    cfg_path = _config_file_path()
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            host = str(data.get("robot_host") or "").strip()
+            if host:
+                return host
+        except Exception:
+            pass
+    return "127.0.0.1"
+
+
+def _save_robot_host(host: str) -> None:
+    try:
+        _config_file_path().write_text(json.dumps({"robot_host": host}, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _is_remote_host(host: str) -> bool:
+    return host.strip().lower() not in ("", "127.0.0.1", "localhost", "::1")
+
+
+ROBOT_HOST: str = _load_robot_host()
+REMOTE_AGENT_PORT: int = 8770
+
+
+class _RemoteAgentBridge:
+    """Poll and proxy HTTP requests to remote Linux robot_agent.py."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._state: dict[str, Any] = {
+            "connected": False,
+            "can0_up": False,
+            "can0_detail": "",
+            "error": "",
+            "arm_proc": {"running": False, "pid": None, "session_dir": None, "exit_code": None, "error": None, "recent_output": []},
+            "can_poll": {"active": False, "error": "", "latest": {}},
+        }
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="remote-agent-poller", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+
+    def trigger_poll(self) -> None:
+        self._wake.set()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return json.loads(json.dumps(self._state))
+
+    def proxy_get(self, path_and_query: str, timeout: float = 5.0) -> tuple[int, dict[str, Any]]:
+        url = f"http://{ROBOT_HOST}:{REMOTE_AGENT_PORT}{path_and_query}"
+        try:
+            with urlopen(UrlRequest(url, headers={"User-Agent": "ReBot-Teleop"}), timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                self._wake.set()
+                return resp.status, data
+        except Exception as exc:
+            err_body = getattr(exc, "read", None)
+            if callable(err_body):
+                try:
+                    data = json.loads(err_body().decode("utf-8"))
+                    code = int(getattr(exc, "code", 502))
+                    return code, data
+                except Exception:
+                    pass
+            return 502, {"ok": False, "message": f"连接远程主机 {ROBOT_HOST}:{REMOTE_AGENT_PORT} 失败: {exc}"}
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self._wake.clear()
+            if _is_remote_host(ROBOT_HOST):
+                url = f"http://{ROBOT_HOST}:{REMOTE_AGENT_PORT}/api/status"
+                try:
+                    with urlopen(UrlRequest(url, headers={"User-Agent": "ReBot-Teleop"}), timeout=0.9) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    with self._lock:
+                        self._state = {
+                            "connected": True,
+                            "can0_up": bool(data.get("can0_up", False)),
+                            "can0_detail": str(data.get("can0_detail") or ""),
+                            "error": "",
+                            "arm_proc": data.get("arm_proc") or self._state["arm_proc"],
+                            "can_poll": data.get("can_poll") or self._state["can_poll"],
+                        }
+                except Exception as exc:
+                    with self._lock:
+                        self._state["connected"] = False
+                        self._state["error"] = str(exc)
+            self._wake.wait(0.8)
+
+
+REMOTE_AGENT = _RemoteAgentBridge()
 
 FORWARD_YAW_RAD: float = 0.0
 LATEST_HEAD_POSE: dict[str, Any] | None = None
@@ -959,7 +1082,7 @@ def _apply_forward_yaw_to_payload(payload: dict[str, Any], yaw_rad: float) -> di
 def _send_speed_udp() -> None:
     try:
         payload = json.dumps(SPEED_STATE).encode("utf-8")
-        _SPEED_SOCK.sendto(payload, ("127.0.0.1", 8768))
+        _SPEED_SOCK.sendto(payload, (ROBOT_HOST, 8768))
     except OSError:
         pass
 
@@ -1062,10 +1185,16 @@ def _read_session_detail(sdir: Path) -> dict[str, Any]:
 
 def _current_dashboard_snapshot() -> dict[str, Any]:
     now_mono = time.monotonic()
-    can_snap = CAN_READER.snapshot()
+    remote_mode = _is_remote_host(ROBOT_HOST)
+    remote_snap = REMOTE_AGENT.snapshot() if remote_mode else None
+    can_snap = (
+        (remote_snap.get("can_poll") or {"active": False, "error": "", "latest": {}})
+        if remote_mode and remote_snap is not None
+        else CAN_READER.snapshot()
+    )
     if (now_mono - ROBOT_UDP_MONO) < 1.0 and ROBOT_UDP_TELEMETRY:
         robot = dict(ROBOT_UDP_TELEMETRY)
-    elif can_snap["active"] and can_snap["latest"]:
+    elif can_snap.get("active") and can_snap.get("latest"):
         robot = dict(can_snap["latest"])
     else:
         robot = {
@@ -1078,14 +1207,17 @@ def _current_dashboard_snapshot() -> dict[str, Any]:
     return {
         "ts": time.time(),
         "version": UPDATE_MANAGER.current_version,
+        "robot_host": ROBOT_HOST,
+        "remote_mode": remote_mode,
+        "remote_agent": remote_snap,
         "robot": robot,
         "vr": LATEST_TELEOP.get("hands") or {},
         "can_poll": {
-            "active": can_snap["active"],
-            "error": can_snap["error"],
+            "active": bool(can_snap.get("active", False)),
+            "error": str(can_snap.get("error") or ""),
         },
         "adb": ADB_MONITOR.snapshot(),
-        "arm_proc": ARM_MANAGER.snapshot(),
+        "arm_proc": (remote_snap.get("arm_proc") if remote_mode and remote_snap is not None else ARM_MANAGER.snapshot()),
         "update": UPDATE_MANAGER.snapshot(),
         "speed": dict(SPEED_STATE),
         "forward_yaw_deg": round(math.degrees(FORWARD_YAW_RAD), 1),
@@ -1180,7 +1312,33 @@ async def process_http(
         ok, msg, adb_st = ADB_MONITOR.launch_dashboard()
         body = json.dumps({"ok": ok, "message": msg, "adb": adb_st}, ensure_ascii=False).encode("utf-8")
         return build_http_response(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, "application/json; charset=utf-8", body)
+    if path == "/api/robot_host/set":
+        global ROBOT_HOST, ROBOT_UDP_MONO, ROBOT_UDP_TELEMETRY
+        host = (qs.get("host") or [""])[0].strip()
+        if not host or not re.match(r"^[A-Za-z0-9._:-]+$", host):
+            body = json.dumps({"ok": False, "message": "无效的主机 IP 或域名"}, ensure_ascii=False).encode("utf-8")
+            return build_http_response(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", body)
+        ROBOT_HOST = host
+        _save_robot_host(host)
+        if _is_remote_host(host):
+            CAN_READER.stop()
+        ROBOT_UDP_MONO = 0.0
+        ROBOT_UDP_TELEMETRY = {}
+        if _ACTIVE_V1_FORWARDER is not None:
+            _ACTIVE_V1_FORWARDER.set_target(host, 63901)
+        REMOTE_AGENT.trigger_poll()
+        _send_speed_udp()
+        body = json.dumps(
+            {"ok": True, "robot_host": ROBOT_HOST, "remote_mode": _is_remote_host(ROBOT_HOST), "message": f"已切换机械臂主机为 {ROBOT_HOST}"},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return build_http_response(HTTPStatus.OK, "application/json; charset=utf-8", body)
     if path == "/api/arm/start":
+        if _is_remote_host(ROBOT_HOST):
+            code, data = REMOTE_AGENT.proxy_get("/api/arm/start", timeout=8.0)
+            if code < 400 and data.get("ok"):
+                _send_speed_udp()
+            return build_http_response(HTTPStatus(code), "application/json; charset=utf-8", json.dumps(data, ensure_ascii=False).encode("utf-8"))
         ok, msg = ARM_MANAGER.start()
         if ok:
             _send_speed_udp()
@@ -1223,20 +1381,32 @@ async def process_http(
             body = json.dumps({"ok": False, "message": str(exc)}, ensure_ascii=False).encode("utf-8")
             return build_http_response(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", body)
     if path == "/api/arm/stop":
+        if _is_remote_host(ROBOT_HOST):
+            code, data = REMOTE_AGENT.proxy_get("/api/arm/stop", timeout=8.0)
+            return build_http_response(HTTPStatus(code), "application/json; charset=utf-8", json.dumps(data, ensure_ascii=False).encode("utf-8"))
         ok, msg = ARM_MANAGER.stop()
         body = json.dumps({"ok": ok, "message": msg, "arm_proc": ARM_MANAGER.snapshot()}, ensure_ascii=False).encode("utf-8")
         return build_http_response(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, "application/json; charset=utf-8", body)
     if path == "/api/logs/sessions":
+        if _is_remote_host(ROBOT_HOST):
+            code, data = REMOTE_AGENT.proxy_get("/api/logs/sessions", timeout=4.0)
+            return build_http_response(HTTPStatus(code), "application/json; charset=utf-8", json.dumps(data, ensure_ascii=False).encode("utf-8"))
         body = json.dumps({"sessions": _list_log_sessions()}, ensure_ascii=False).encode("utf-8")
         return build_http_response(HTTPStatus.OK, "application/json; charset=utf-8", body)
     if path == "/api/logs/session":
         sid = (qs.get("id") or [""])[0]
+        if _is_remote_host(ROBOT_HOST):
+            code, data = REMOTE_AGENT.proxy_get(f"/api/logs/session?id={sid}", timeout=5.0)
+            return build_http_response(HTTPStatus(code), "application/json; charset=utf-8", json.dumps(data, ensure_ascii=False).encode("utf-8"))
         sdir = _find_session_dir_by_id(sid)
         if sdir is None:
             return build_http_response(HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", b'{"error":"not found"}')
         body = json.dumps(_read_session_detail(sdir), ensure_ascii=False).encode("utf-8")
         return build_http_response(HTTPStatus.OK, "application/json; charset=utf-8", body)
     if path == "/api/logs/open":
+        if _is_remote_host(ROBOT_HOST):
+            body = json.dumps({"ok": False, "message": f"日志位于远程主机 {ROBOT_HOST}，请直接在当前页面查看详情"}, ensure_ascii=False).encode("utf-8")
+            return build_http_response(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", body)
         sid = (qs.get("id") or [""])[0]
         sdir = _find_session_dir_by_id(sid)
         if sdir is None:
@@ -1245,10 +1415,16 @@ async def process_http(
         body = json.dumps({"ok": True, "path": str(sdir)}, ensure_ascii=False).encode("utf-8")
         return build_http_response(HTTPStatus.OK, "application/json; charset=utf-8", body)
     if path == "/api/can/start":
+        if _is_remote_host(ROBOT_HOST):
+            code, data = REMOTE_AGENT.proxy_get("/api/can/start", timeout=6.0)
+            return build_http_response(HTTPStatus(code), "application/json; charset=utf-8", json.dumps(data, ensure_ascii=False).encode("utf-8"))
         ok, msg = CAN_READER.start()
         body = json.dumps({"ok": ok, "message": msg, "can_poll": CAN_READER.snapshot()}, ensure_ascii=False).encode("utf-8")
         return build_http_response(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, "application/json; charset=utf-8", body)
     if path == "/api/can/stop":
+        if _is_remote_host(ROBOT_HOST):
+            code, data = REMOTE_AGENT.proxy_get("/api/can/stop", timeout=4.0)
+            return build_http_response(HTTPStatus(code), "application/json; charset=utf-8", json.dumps(data, ensure_ascii=False).encode("utf-8"))
         CAN_READER.stop()
         body = json.dumps({"ok": True, "message": "stopped", "can_poll": CAN_READER.snapshot()}, ensure_ascii=False).encode("utf-8")
         return build_http_response(HTTPStatus.OK, "application/json; charset=utf-8", body)
@@ -1356,12 +1532,16 @@ async def run_server(args: argparse.Namespace) -> None:
         udp_target = parse_host_port(args.udp_out)
         udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
+    global _ACTIVE_V1_FORWARDER
     v1_forwarder: V1TcpForwarder | None = None
     if args.v1_forward:
         v1_host, v1_port = parse_host_port(args.v1_forward)
+        if v1_host in ("127.0.0.1", "localhost") and _is_remote_host(ROBOT_HOST):
+            v1_host = ROBOT_HOST
         v1_forwarder = V1TcpForwarder(
             v1_host, v1_port, swap_trigger_grip=args.v1_swap_trigger_grip
         )
+        _ACTIVE_V1_FORWARDER = v1_forwarder
 
     record_file = args.record.open("a", encoding="utf-8") if args.record else None
     subscribers: set[ServerConnection] = set()
@@ -1525,10 +1705,11 @@ async def run_server(args: argparse.Namespace) -> None:
     loop = asyncio.get_running_loop()
     robot_udp_transport, _ = await loop.create_datagram_endpoint(
         _RobotTelemetryProtocol,
-        local_addr=("127.0.0.1", args.robot_udp_port),
+        local_addr=("0.0.0.0", args.robot_udp_port),
     )
 
     ADB_MONITOR.start()
+    REMOTE_AGENT.start()
     try:
         async with serve(ws_handler, args.host, args.port, process_request=process_http):
             print(
@@ -1546,6 +1727,7 @@ async def run_server(args: argparse.Namespace) -> None:
     finally:
         ARM_MANAGER.stop()
         ADB_MONITOR.stop()
+        REMOTE_AGENT.stop()
         CAN_READER.stop()
         robot_udp_transport.close()
         for sess in ik_sessions.values():
