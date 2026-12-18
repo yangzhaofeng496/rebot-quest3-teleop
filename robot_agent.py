@@ -239,7 +239,9 @@ class RemoteArmManager:
                 "recent_output": list(self._output)[-12:],
             }
 
-    def start(self, *, telemetry_host: str, can_reader: DirectCanReader) -> tuple[bool, str]:
+    def start(self, *, telemetry_host: str, can_reader: DirectCanReader, hand: str = "right") -> tuple[bool, str]:
+        if hand not in ("left", "right"):
+            hand = "right"
         with self._lock:
             if self._is_running_unlocked():
                 return True, f"机械臂控制程序已在运行 (PID {self._proc.pid})"
@@ -265,6 +267,7 @@ class RemoteArmManager:
             self.python_bin,
             str(runner),
             "--robot-port", self.robot_port,
+            "--hand", hand,
             "--rs-zero-confirmed",
             "--control-config", str(cfg),
             "--telemetry-host", telemetry_host,
@@ -436,8 +439,11 @@ def make_handler(arm_mgr: RemoteArmManager, can_reader: DirectCanReader):
                 return
             if path == "/api/arm/start":
                 th = (qs.get("telemetry_host") or [""])[0].strip() or self.client_address[0]
-                ok, msg = arm_mgr.start(telemetry_host=th, can_reader=can_reader)
-                self._send_json(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, {"ok": ok, "message": msg, "arm_proc": arm_mgr.snapshot()})
+                hand = (qs.get("hand") or ["right"])[0].strip().lower()
+                if hand not in ("left", "right"):
+                    hand = "right"
+                ok, msg = arm_mgr.start(telemetry_host=th, can_reader=can_reader, hand=hand)
+                self._send_json(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, {"ok": ok, "message": msg, "hand": hand, "arm_proc": arm_mgr.snapshot()})
                 return
             if path == "/api/arm/stop":
                 ok, msg = arm_mgr.stop()

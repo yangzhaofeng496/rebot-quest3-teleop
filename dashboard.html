@@ -507,11 +507,18 @@
       <span id="speed-sync-pill" class="pill">未同步</span>
     </div>
     <div class="speed-ctrl">
-      <label for="robot-host-input">机械臂主机 IP</label>
-      <input id="robot-host-input" type="text" value="127.0.0.1" placeholder="192.168.2.61" style="width:132px;background:#0f172a;color:#e2e8f0;border:1px solid rgba(148,163,184,0.3);border-radius:7px;padding:4px 8px;font-size:12px;" />
-      <button id="btn-robot-host-apply" class="btn sm primary" type="button">切换</button>
-      <button id="btn-robot-host-local" class="btn sm" type="button" title="切回本机 127.0.0.1">本机</button>
-      <span id="remote-agent-pill" class="pill">本机模式</span>
+      <label for="left-host-input">左臂 (L) IP</label>
+      <input id="left-host-input" type="text" value="127.0.0.1" placeholder="127.0.0.1" style="width:118px;background:#0f172a;color:#e2e8f0;border:1px solid rgba(148,163,184,0.3);border-radius:7px;padding:4px 8px;font-size:12px;" />
+      <button id="btn-left-host-apply" class="btn sm" type="button">切换</button>
+      <button id="btn-left-arm-toggle" class="btn sm primary" type="button">启动左臂</button>
+      <span id="left-arm-pill" class="pill">左臂: 离线</span>
+    </div>
+    <div class="speed-ctrl">
+      <label for="right-host-input">右臂 (R) IP</label>
+      <input id="right-host-input" type="text" value="192.168.2.61" placeholder="192.168.2.61" style="width:118px;background:#0f172a;color:#e2e8f0;border:1px solid rgba(148,163,184,0.3);border-radius:7px;padding:4px 8px;font-size:12px;" />
+      <button id="btn-right-host-apply" class="btn sm" type="button">切换</button>
+      <button id="btn-right-arm-toggle" class="btn sm primary" type="button">启动右臂</button>
+      <span id="right-arm-pill" class="pill">右臂: 离线</span>
     </div>
   </section>
 
@@ -743,7 +750,16 @@
     const worldAxes = new THREE.AxesHelper(0.16);
     urdfRoot.add(worldAxes);
 
-    const urdfJoints = {};
+    const leftUrdfRoot = new THREE.Group();
+    leftUrdfRoot.position.y = 0.25;
+    urdfRoot.add(leftUrdfRoot);
+    const rightUrdfRoot = new THREE.Group();
+    rightUrdfRoot.position.y = -0.25;
+    urdfRoot.add(rightUrdfRoot);
+
+    const urdfJointsLeft = {};
+    const urdfJointsRight = {};
+    const urdfJoints = urdfJointsRight;
     const urdfLoadStatus = document.getElementById('urdf-load-status');
 
     function parseVec3(str, fallback = [0, 0, 0]) {
@@ -778,7 +794,6 @@
         });
       }
 
-      const links = {};
       const stlLoader = new STLLoader();
       const meshCache = new Map();
       const loadMesh = (resolvedUrl) => {
@@ -791,83 +806,89 @@
       };
 
       const meshPromises = [];
-      for (const linkEl of robotEl.querySelectorAll(':scope > link')) {
-        const name = linkEl.getAttribute('name');
-        const linkGroup = new THREE.Group();
-        linkGroup.name = name;
-        links[name] = linkGroup;
+      const buildArmInto = (targetRoot, jointOut) => {
+        const links = {};
+        for (const linkEl of robotEl.querySelectorAll(':scope > link')) {
+          const name = linkEl.getAttribute('name');
+          const linkGroup = new THREE.Group();
+          linkGroup.name = name;
+          links[name] = linkGroup;
 
-        for (const visEl of linkEl.querySelectorAll(':scope > visual')) {
-          const meshEl = visEl.querySelector('geometry > mesh');
-          if (!meshEl) continue;
-          const filename = meshEl.getAttribute('filename');
-          if (!filename) continue;
-          const scale = parseVec3(meshEl.getAttribute('scale'), [1, 1, 1]);
-          const originEl = visEl.querySelector('origin');
+          for (const visEl of linkEl.querySelectorAll(':scope > visual')) {
+            const meshEl = visEl.querySelector('geometry > mesh');
+            if (!meshEl) continue;
+            const filename = meshEl.getAttribute('filename');
+            if (!filename) continue;
+            const scale = parseVec3(meshEl.getAttribute('scale'), [1, 1, 1]);
+            const originEl = visEl.querySelector('origin');
+            const xyz = parseVec3(originEl?.getAttribute('xyz'));
+            const rpy = parseVec3(originEl?.getAttribute('rpy'));
+            const matName = visEl.querySelector('material')?.getAttribute('name') || '';
+            const mat = materials[matName] || new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.5, metalness: 0.3 });
+
+            const holder = new THREE.Group();
+            holder.position.set(xyz[0], xyz[1], xyz[2]);
+            holder.quaternion.setFromEuler(new THREE.Euler(rpy[0], rpy[1], rpy[2], 'ZYX'));
+            linkGroup.add(holder);
+
+            const resolvedUrl = new URL(filename, new URL(urdfUrl, window.location.origin)).pathname;
+            meshPromises.push(
+              loadMesh(resolvedUrl).then((geom) => {
+                const mesh = new THREE.Mesh(geom, mat);
+                mesh.scale.set(scale[0], scale[1], scale[2]);
+                mesh.castShadow = true;
+                mesh.receiveShadow = true;
+                holder.add(mesh);
+              }).catch((err) => {
+                console.warn('STL load failed:', resolvedUrl, err);
+              })
+            );
+          }
+        }
+
+        const childSet = new Set();
+        for (const jointEl of robotEl.querySelectorAll(':scope > joint')) {
+          const jName = jointEl.getAttribute('name');
+          const jType = jointEl.getAttribute('type') || 'fixed';
+          const parentName = jointEl.querySelector('parent')?.getAttribute('link');
+          const childName = jointEl.querySelector('child')?.getAttribute('link');
+          const parentGroup = links[parentName];
+          const childGroup = links[childName];
+          if (!parentGroup || !childGroup) continue;
+          childSet.add(childName);
+
+          const originEl = jointEl.querySelector('origin');
           const xyz = parseVec3(originEl?.getAttribute('xyz'));
           const rpy = parseVec3(originEl?.getAttribute('rpy'));
-          const matName = visEl.querySelector('material')?.getAttribute('name') || '';
-          const mat = materials[matName] || new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.5, metalness: 0.3 });
+          const axisArr = parseVec3(jointEl.querySelector('axis')?.getAttribute('xyz'), [0, 0, 1]);
+          const axisVec = new THREE.Vector3(axisArr[0], axisArr[1], axisArr[2]);
+          if (axisVec.lengthSq() > 0) axisVec.normalize();
 
-          const holder = new THREE.Group();
-          holder.position.set(xyz[0], xyz[1], xyz[2]);
-          holder.quaternion.setFromEuler(new THREE.Euler(rpy[0], rpy[1], rpy[2], 'ZYX'));
-          linkGroup.add(holder);
+          const jointOrigin = new THREE.Group();
+          jointOrigin.position.set(xyz[0], xyz[1], xyz[2]);
+          jointOrigin.quaternion.setFromEuler(new THREE.Euler(rpy[0], rpy[1], rpy[2], 'ZYX'));
 
-          const resolvedUrl = new URL(filename, new URL(urdfUrl, window.location.origin)).pathname;
-          meshPromises.push(
-            loadMesh(resolvedUrl).then((geom) => {
-              const mesh = new THREE.Mesh(geom, mat);
-              mesh.scale.set(scale[0], scale[1], scale[2]);
-              mesh.castShadow = true;
-              mesh.receiveShadow = true;
-              holder.add(mesh);
-            }).catch((err) => {
-              console.warn('STL load failed:', resolvedUrl, err);
-            })
-          );
+          const motionGroup = new THREE.Group();
+          motionGroup.name = `joint_${jName}`;
+          jointOrigin.add(motionGroup);
+          motionGroup.add(childGroup);
+          parentGroup.add(jointOrigin);
+
+          jointOut[jName] = { type: jType, axis: axisVec, motionGroup };
         }
-      }
 
-      const childSet = new Set();
-      for (const jointEl of robotEl.querySelectorAll(':scope > joint')) {
-        const jName = jointEl.getAttribute('name');
-        const jType = jointEl.getAttribute('type') || 'fixed';
-        const parentName = jointEl.querySelector('parent')?.getAttribute('link');
-        const childName = jointEl.querySelector('child')?.getAttribute('link');
-        const parentGroup = links[parentName];
-        const childGroup = links[childName];
-        if (!parentGroup || !childGroup) continue;
-        childSet.add(childName);
-
-        const originEl = jointEl.querySelector('origin');
-        const xyz = parseVec3(originEl?.getAttribute('xyz'));
-        const rpy = parseVec3(originEl?.getAttribute('rpy'));
-        const axisArr = parseVec3(jointEl.querySelector('axis')?.getAttribute('xyz'), [0, 0, 1]);
-        const axisVec = new THREE.Vector3(axisArr[0], axisArr[1], axisArr[2]);
-        if (axisVec.lengthSq() > 0) axisVec.normalize();
-
-        const jointOrigin = new THREE.Group();
-        jointOrigin.position.set(xyz[0], xyz[1], xyz[2]);
-        jointOrigin.quaternion.setFromEuler(new THREE.Euler(rpy[0], rpy[1], rpy[2], 'ZYX'));
-
-        const motionGroup = new THREE.Group();
-        motionGroup.name = `joint_${jName}`;
-        jointOrigin.add(motionGroup);
-        motionGroup.add(childGroup);
-        parentGroup.add(jointOrigin);
-
-        urdfJoints[jName] = { type: jType, axis: axisVec, motionGroup };
-      }
-
-      for (const [linkName, grp] of Object.entries(links)) {
-        if (!childSet.has(linkName)) {
-          urdfRoot.add(grp);
+        for (const [linkName, grp] of Object.entries(links)) {
+          if (!childSet.has(linkName)) {
+            targetRoot.add(grp);
+          }
         }
-      }
+      };
+
+      buildArmInto(leftUrdfRoot, urdfJointsLeft);
+      buildArmInto(rightUrdfRoot, urdfJointsRight);
 
       await Promise.all(meshPromises);
-      urdfLoadStatus.textContent = 'URDF 模型已就绪 (ReBot_Arm_RS + STL 网格)';
+      urdfLoadStatus.textContent = '双臂 URDF 模型已就绪 (左臂 +Y / 右臂 -Y)';
     }
 
     let lastAnglesDeg = [0, 0, 0, 0, 0, 0, 0];
@@ -1069,32 +1090,50 @@
     const gripSpeedSlider = document.getElementById('grip-speed-slider');
     const gripSpeedVal = document.getElementById('grip-speed-val');
     const speedSyncPill = document.getElementById('speed-sync-pill');
-    const robotHostInput = document.getElementById('robot-host-input');
-    const btnRobotHostApply = document.getElementById('btn-robot-host-apply');
-    const btnRobotHostLocal = document.getElementById('btn-robot-host-local');
-    const remoteAgentPill = document.getElementById('remote-agent-pill');
-    let hostEditing = false;
-    robotHostInput.addEventListener('focus', () => { hostEditing = true; });
-    robotHostInput.addEventListener('blur', () => { hostEditing = false; });
-    async function applyRobotHost(host) {
+    const leftHostInput = document.getElementById('left-host-input');
+    const btnLeftHostApply = document.getElementById('btn-left-host-apply');
+    const btnLeftArmToggle = document.getElementById('btn-left-arm-toggle');
+    const leftArmPill = document.getElementById('left-arm-pill');
+    const rightHostInput = document.getElementById('right-host-input');
+    const btnRightHostApply = document.getElementById('btn-right-host-apply');
+    const btnRightArmToggle = document.getElementById('btn-right-arm-toggle');
+    const rightArmPill = document.getElementById('right-arm-pill');
+    let leftArmRunning = false;
+    let rightArmRunning = false;
+    let editingSide = null;
+    leftHostInput.addEventListener('focus', () => { editingSide = 'left'; });
+    leftHostInput.addEventListener('blur', () => { if (editingSide === 'left') editingSide = null; });
+    rightHostInput.addEventListener('focus', () => { editingSide = 'right'; });
+    rightHostInput.addEventListener('blur', () => { if (editingSide === 'right') editingSide = null; });
+    async function applyArmHost(side, host) {
       const h = String(host || '').trim();
       if (!h) return;
-      btnRobotHostApply.disabled = true;
       try {
-        const res = await callApi(`/api/robot_host/set?host=${encodeURIComponent(h)}`);
-        robotHostInput.value = res.robot_host || h;
-        hostEditing = false;
+        const res = await callApi(`/api/arm_hosts/set?side=${side}&host=${encodeURIComponent(h)}`);
+        if (side === 'left') leftHostInput.value = (res.arm_hosts || {}).left || h;
+        else rightHostInput.value = (res.arm_hosts || {}).right || h;
+        editingSide = null;
         errBanner.classList.remove('show');
       } catch (err) {
         errBanner.textContent = `切换主机失败: ${err.message}`;
         errBanner.classList.add('show');
-      } finally {
-        btnRobotHostApply.disabled = false;
       }
     }
-    btnRobotHostApply.addEventListener('click', () => applyRobotHost(robotHostInput.value));
-    btnRobotHostLocal.addEventListener('click', () => applyRobotHost('127.0.0.1'));
-    robotHostInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') applyRobotHost(robotHostInput.value); });
+    btnLeftHostApply.addEventListener('click', () => applyArmHost('left', leftHostInput.value));
+    btnRightHostApply.addEventListener('click', () => applyArmHost('right', rightHostInput.value));
+    leftHostInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') applyArmHost('left', leftHostInput.value); });
+    rightHostInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') applyArmHost('right', rightHostInput.value); });
+    async function toggleSingleArm(side, isRunning) {
+      try {
+        await callApi(isRunning ? `/api/arm/stop?side=${side}` : `/api/arm/start?side=${side}`);
+        errBanner.classList.remove('show');
+      } catch (err) {
+        errBanner.textContent = `${side === 'left' ? '左臂' : '右臂'}操作失败: ${err.message}`;
+        errBanner.classList.add('show');
+      }
+    }
+    btnLeftArmToggle.addEventListener('click', () => toggleSingleArm('left', leftArmRunning));
+    btnRightArmToggle.addEventListener('click', () => toggleSingleArm('right', rightArmRunning));
     let speedTimer = null;
     let speedDragging = false;
 
@@ -1155,10 +1194,10 @@
     }
 
     btnArmToggle.addEventListener('click', async () => {
-      const endpoint = armProcRunning ? '/api/arm/stop' : '/api/arm/start';
+      const endpoint = armProcRunning ? '/api/arm/stop?side=both' : '/api/arm/start?side=both';
       const oldLabel = btnArmToggle.textContent;
       btnArmToggle.disabled = true;
-      btnArmToggle.textContent = armProcRunning ? '正在停止...' : '正在启动...';
+      btnArmToggle.textContent = armProcRunning ? '正在停止双臂...' : '正在启动双臂...';
       try {
         prevArmExitShown = null;
         await callApi(endpoint);
@@ -1289,8 +1328,9 @@
         btnUpdate.style.display = 'none';
       }
 
-      armProcRunning = Boolean(armProc.running);
-      btnArmToggle.textContent = armProcRunning ? `停止机械臂 (PID ${armProc.pid})` : '启动机械臂程序';
+      const armsObj = snap.arms || {};
+      armProcRunning = Boolean(armProc.running || armsObj.left?.arm_proc?.running || armsObj.right?.arm_proc?.running);
+      btnArmToggle.textContent = armProcRunning ? '停止双臂程序' : '启动双臂程序';
       btnArmToggle.className = armProcRunning ? 'btn danger' : 'btn primary';
       if (!armProcRunning && armProc.exit_code !== null && armProc.exit_code !== undefined && armProc.exit_code !== 0) {
         const tail = (armProc.recent_output || []).slice(-4).join(' | ');
@@ -1331,19 +1371,38 @@
         btnQuestLaunch.className = 'btn xr';
       }
 
-      if (snap.robot_host && !hostEditing && document.activeElement !== robotHostInput) {
-        robotHostInput.value = snap.robot_host;
-      }
-      if (snap.remote_mode) {
-        const ra = snap.remote_agent || {};
-        if (ra.connected) {
-          setPill(remoteAgentPill, ra.can0_up ? 'ok' : 'warn', ra.can0_up ? `远程 ${snap.robot_host} (can0 就绪)` : `远程 ${snap.robot_host} (can0 未就绪)`);
+      const arms = snap.arms || {};
+      const ah = snap.arm_hosts || {};
+      if (ah.left && editingSide !== 'left' && document.activeElement !== leftHostInput) leftHostInput.value = ah.left;
+      if (ah.right && editingSide !== 'right' && document.activeElement !== rightHostInput) rightHostInput.value = ah.right;
+
+      function updateSideUi(side, info, pillEl, btnEl, labelPrefix) {
+        const running = Boolean((info.arm_proc || {}).running);
+        const r = info.robot || {};
+        const online = Boolean(r.connected);
+        if (online) {
+          setPill(pillEl, 'ok', `${labelPrefix}: 实时 (${(r.state || 'idle').toUpperCase()})`);
+        } else if (info.remote_mode) {
+          const ra = info.remote_agent || {};
+          if (ra.connected) {
+            setPill(pillEl, ra.can0_up ? 'warn' : 'bad', ra.can0_up ? `${labelPrefix}: 远程就绪` : `${labelPrefix}: can0 未就绪`);
+          } else {
+            setPill(pillEl, 'bad', `${labelPrefix}: 远程未连`);
+          }
         } else {
-          setPill(remoteAgentPill, 'bad', `远程 ${snap.robot_host} 未连接`);
+          setPill(pillEl, running ? 'warn' : '', running ? `${labelPrefix}: 启动中` : `${labelPrefix}: 本机待机`);
         }
-      } else {
-        setPill(remoteAgentPill, '', '本机模式');
+        btnEl.textContent = running ? `停止${labelPrefix}` : `启动${labelPrefix}`;
+        btnEl.className = running ? 'btn sm danger' : 'btn sm primary';
+        return running;
       }
+
+      leftArmRunning = updateSideUi('left', arms.left || {}, leftArmPill, btnLeftArmToggle, '左臂');
+      rightArmRunning = updateSideUi('right', arms.right || {}, rightArmPill, btnRightArmToggle, '右臂');
+      const leftAngles = ((arms.left || {}).robot || {}).actual_deg;
+      const rightAngles = ((arms.right || {}).robot || {}).actual_deg;
+      if (Array.isArray(leftAngles) && leftAngles.length >= 6) applyAnglesToJointMap(urdfJointsLeft, leftAngles);
+      if (Array.isArray(rightAngles) && rightAngles.length >= 6) applyAnglesToJointMap(urdfJointsRight, rightAngles);
 
       if (!speedDragging && snap.speed) {
         const aS = Number(snap.speed.arm_scale ?? 1.0);
