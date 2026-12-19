@@ -507,18 +507,14 @@
       <span id="speed-sync-pill" class="pill">未同步</span>
     </div>
     <div class="speed-ctrl">
-      <label for="left-host-input">左臂 (L) IP</label>
-      <input id="left-host-input" type="text" value="127.0.0.1" placeholder="127.0.0.1" style="width:118px;background:#0f172a;color:#e2e8f0;border:1px solid rgba(148,163,184,0.3);border-radius:7px;padding:4px 8px;font-size:12px;" />
-      <button id="btn-left-host-apply" class="btn sm" type="button">切换</button>
-      <button id="btn-left-arm-toggle" class="btn sm primary" type="button">启动左臂</button>
-      <span id="left-arm-pill" class="pill">左臂: 离线</span>
-    </div>
-    <div class="speed-ctrl">
-      <label for="right-host-input">右臂 (R) IP</label>
-      <input id="right-host-input" type="text" value="192.168.2.61" placeholder="192.168.2.61" style="width:118px;background:#0f172a;color:#e2e8f0;border:1px solid rgba(148,163,184,0.3);border-radius:7px;padding:4px 8px;font-size:12px;" />
-      <button id="btn-right-host-apply" class="btn sm" type="button">切换</button>
-      <button id="btn-right-arm-toggle" class="btn sm primary" type="button">启动右臂</button>
-      <span id="right-arm-pill" class="pill">右臂: 离线</span>
+      <label for="robot-host-input">机械臂主机 IP</label>
+      <input id="robot-host-input" type="text" value="192.168.2.61" placeholder="192.168.2.61" style="width:128px;background:#0f172a;color:#e2e8f0;border:1px solid rgba(148,163,184,0.3);border-radius:7px;padding:4px 8px;font-size:12px;" />
+      <button id="btn-robot-host-apply" class="btn sm primary" type="button">切换</button>
+      <button id="btn-robot-host-local" class="btn sm" type="button" title="切回本机 127.0.0.1">本机</button>
+      <button id="btn-left-arm-toggle" class="btn sm primary" type="button">启动左臂 (can0)</button>
+      <span id="left-arm-pill" class="pill">左臂 can0: 离线</span>
+      <button id="btn-right-arm-toggle" class="btn sm primary" type="button">启动右臂 (can1)</button>
+      <span id="right-arm-pill" class="pill">右臂 can1: 离线</span>
     </div>
   </section>
 
@@ -1090,45 +1086,43 @@
     const gripSpeedSlider = document.getElementById('grip-speed-slider');
     const gripSpeedVal = document.getElementById('grip-speed-val');
     const speedSyncPill = document.getElementById('speed-sync-pill');
-    const leftHostInput = document.getElementById('left-host-input');
-    const btnLeftHostApply = document.getElementById('btn-left-host-apply');
+    const robotHostInput = document.getElementById('robot-host-input');
+    const btnRobotHostApply = document.getElementById('btn-robot-host-apply');
+    const btnRobotHostLocal = document.getElementById('btn-robot-host-local');
     const btnLeftArmToggle = document.getElementById('btn-left-arm-toggle');
     const leftArmPill = document.getElementById('left-arm-pill');
-    const rightHostInput = document.getElementById('right-host-input');
-    const btnRightHostApply = document.getElementById('btn-right-host-apply');
     const btnRightArmToggle = document.getElementById('btn-right-arm-toggle');
     const rightArmPill = document.getElementById('right-arm-pill');
     let leftArmRunning = false;
     let rightArmRunning = false;
-    let editingSide = null;
-    leftHostInput.addEventListener('focus', () => { editingSide = 'left'; });
-    leftHostInput.addEventListener('blur', () => { if (editingSide === 'left') editingSide = null; });
-    rightHostInput.addEventListener('focus', () => { editingSide = 'right'; });
-    rightHostInput.addEventListener('blur', () => { if (editingSide === 'right') editingSide = null; });
-    async function applyArmHost(side, host) {
+    let hostEditing = false;
+    robotHostInput.addEventListener('focus', () => { hostEditing = true; });
+    robotHostInput.addEventListener('blur', () => { hostEditing = false; });
+    async function applyRobotHost(host) {
       const h = String(host || '').trim();
       if (!h) return;
+      btnRobotHostApply.disabled = true;
       try {
-        const res = await callApi(`/api/arm_hosts/set?side=${side}&host=${encodeURIComponent(h)}`);
-        if (side === 'left') leftHostInput.value = (res.arm_hosts || {}).left || h;
-        else rightHostInput.value = (res.arm_hosts || {}).right || h;
-        editingSide = null;
+        const res = await callApi(`/api/robot_host/set?host=${encodeURIComponent(h)}`);
+        robotHostInput.value = res.robot_host || h;
+        hostEditing = false;
         errBanner.classList.remove('show');
       } catch (err) {
         errBanner.textContent = `切换主机失败: ${err.message}`;
         errBanner.classList.add('show');
+      } finally {
+        btnRobotHostApply.disabled = false;
       }
     }
-    btnLeftHostApply.addEventListener('click', () => applyArmHost('left', leftHostInput.value));
-    btnRightHostApply.addEventListener('click', () => applyArmHost('right', rightHostInput.value));
-    leftHostInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') applyArmHost('left', leftHostInput.value); });
-    rightHostInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') applyArmHost('right', rightHostInput.value); });
+    btnRobotHostApply.addEventListener('click', () => applyRobotHost(robotHostInput.value));
+    btnRobotHostLocal.addEventListener('click', () => applyRobotHost('127.0.0.1'));
+    robotHostInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') applyRobotHost(robotHostInput.value); });
     async function toggleSingleArm(side, isRunning) {
       try {
         await callApi(isRunning ? `/api/arm/stop?side=${side}` : `/api/arm/start?side=${side}`);
         errBanner.classList.remove('show');
       } catch (err) {
-        errBanner.textContent = `${side === 'left' ? '左臂' : '右臂'}操作失败: ${err.message}`;
+        errBanner.textContent = `${side === 'left' ? '左臂 (can0)' : '右臂 (can1)'}操作失败: ${err.message}`;
         errBanner.classList.add('show');
       }
     }
@@ -1372,27 +1366,27 @@
       }
 
       const arms = snap.arms || {};
-      const ah = snap.arm_hosts || {};
-      if (ah.left && editingSide !== 'left' && document.activeElement !== leftHostInput) leftHostInput.value = ah.left;
-      if (ah.right && editingSide !== 'right' && document.activeElement !== rightHostInput) rightHostInput.value = ah.right;
+      if (snap.robot_host && !hostEditing && document.activeElement !== robotHostInput) {
+        robotHostInput.value = snap.robot_host;
+      }
 
       function updateSideUi(side, info, pillEl, btnEl, labelPrefix) {
+        const canPort = info.can_port || (side === 'left' ? 'can0' : 'can1');
         const running = Boolean((info.arm_proc || {}).running);
         const r = info.robot || {};
         const online = Boolean(r.connected);
         if (online) {
-          setPill(pillEl, 'ok', `${labelPrefix}: 实时 (${(r.state || 'idle').toUpperCase()})`);
+          setPill(pillEl, 'ok', `${labelPrefix} ${canPort}: 实时 (${(r.state || 'idle').toUpperCase()})`);
         } else if (info.remote_mode) {
-          const ra = info.remote_agent || {};
-          if (ra.connected) {
-            setPill(pillEl, ra.can0_up ? 'warn' : 'bad', ra.can0_up ? `${labelPrefix}: 远程就绪` : `${labelPrefix}: can0 未就绪`);
+          if (info.remote_connected) {
+            setPill(pillEl, info.can_up ? 'warn' : 'bad', info.can_up ? `${labelPrefix} ${canPort}: 就绪` : `${labelPrefix} ${canPort}: 未就绪`);
           } else {
-            setPill(pillEl, 'bad', `${labelPrefix}: 远程未连`);
+            setPill(pillEl, 'bad', `${labelPrefix} ${canPort}: 主机未连`);
           }
         } else {
-          setPill(pillEl, running ? 'warn' : '', running ? `${labelPrefix}: 启动中` : `${labelPrefix}: 本机待机`);
+          setPill(pillEl, running ? 'warn' : '', running ? `${labelPrefix} ${canPort}: 启动中` : `${labelPrefix} ${canPort}: 本机待机`);
         }
-        btnEl.textContent = running ? `停止${labelPrefix}` : `启动${labelPrefix}`;
+        btnEl.textContent = running ? `停止${labelPrefix} (${canPort})` : `启动${labelPrefix} (${canPort})`;
         btnEl.className = running ? 'btn sm danger' : 'btn sm primary';
         return running;
       }

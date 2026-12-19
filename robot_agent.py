@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Remote Robot Host Agent for ReBot B601-RS (runs on the Linux machine with can0).
+"""Remote Robot Host Agent for ReBot B601-RS (runs on the Linux machine with can0 & can1).
 
 Exposes a lightweight HTTP/JSON API on port 8770 so the Mac Quest 3 dashboard
-can remotely start/stop run_rebot_vr_rs.py, poll can0 joint angles, and view logs.
+can remotely start/stop left (can0) and right (can1) run_rebot_vr_rs.py processes,
+poll CAN joint angles, and view logs.
 """
 
 from __future__ import annotations
@@ -10,7 +11,6 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import math
 import os
 import platform
 import shutil
@@ -46,6 +46,11 @@ JOINT_NAMES = (
     "gripper",
 )
 
+SIDE_PORTS = {
+    "left": {"can": "can0", "vr_port": 63901, "speed_port": 8768},
+    "right": {"can": "can1", "vr_port": 63902, "speed_port": 8769},
+}
+
 
 def _session_root() -> Path:
     root = Path(os.environ.get("REBOT_TELEOP_LOGS", str(Path.home() / "ReBotTeleopLogs"))) / "sessions"
@@ -53,12 +58,12 @@ def _session_root() -> Path:
     return root
 
 
-def _check_can0_status() -> tuple[bool, str]:
+def _check_can_status(iface: str) -> tuple[bool, str]:
     if platform.system() != "Linux":
         return True, f"non-linux ({platform.system()})"
-    sys_can = Path("/sys/class/net/can0")
+    sys_can = Path(f"/sys/class/net/{iface}")
     if not sys_can.exists():
-        return False, "未检测到 can0 网络接口（请确认 CAN-USB 已插好并加载驱动）"
+        return False, f"未检测到 {iface} 接口"
     operstate = ""
     try:
         operstate = (sys_can / "operstate").read_text(encoding="utf-8").strip().lower()
@@ -68,7 +73,7 @@ def _check_can0_status() -> tuple[bool, str]:
     detail = operstate or "unknown"
     if Path(ip_bin).exists():
         try:
-            res = subprocess.run([ip_bin, "-details", "link", "show", "can0"], capture_output=True, text=True, timeout=2.0)
+            res = subprocess.run([ip_bin, "-details", "link", "show", iface], capture_output=True, text=True, timeout=2.0)
             if res.returncode == 0:
                 first_line = res.stdout.splitlines()[0] if res.stdout else ""
                 is_up = ("UP" in first_line) or (operstate == "up")
@@ -84,8 +89,8 @@ def _check_can0_status() -> tuple[bool, str]:
     return operstate == "up", detail
 
 
-def _try_bring_up_can0() -> tuple[bool, str]:
-    up, detail = _check_can0_status()
+def _try_bring_up_can(iface: str) -> tuple[bool, str]:
+    up, detail = _check_can_status(iface)
     if up:
         return True, detail
     if platform.system() != "Linux":
@@ -94,17 +99,17 @@ def _try_bring_up_can0() -> tuple[bool, str]:
     sudo_bin = shutil.which("sudo")
     if not Path(ip_bin).exists():
         return False, detail
-    cmds = [[ip_bin, "link", "set", "can0", "up", "type", "can", "bitrate", "1000000"]]
+    cmds = [[ip_bin, "link", "set", iface, "up", "type", "can", "bitrate", "1000000"]]
     if sudo_bin:
-        cmds.append([sudo_bin, "-n", ip_bin, "link", "set", "can0", "up", "type", "can", "bitrate", "1000000"])
+        cmds.append([sudo_bin, "-n", ip_bin, "link", "set", iface, "up", "type", "can", "bitrate", "1000000"])
     for cmd in cmds:
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0)
             if res.returncode == 0:
-                return _check_can0_status()
+                return _check_can_status(iface)
         except Exception:
             pass
-    return _check_can0_status()
+    return _check_can_status(iface)
 
 
 class DirectCanReader:
@@ -138,13 +143,13 @@ class DirectCanReader:
                 return True, "already running"
             if arm_running:
                 return False, "控制程序正在运行并推送实时流，无需直连 CAN"
-            up, detail = _try_bring_up_can0()
+            up, detail = _try_bring_up_can(self.port)
             if not up:
-                return False, f"can0 未就绪 ({detail})"
+                return False, f"{self.port} 未就绪 ({detail})"
             self._stop.clear()
             self.error = ""
             self.active = True
-            self._thread = threading.Thread(target=self._run, name="remote-can-poller", daemon=True)
+            self._thread = threading.Thread(target=self._run, name=f"remote-can-{self.port}", daemon=True)
             self._thread.start()
             return True, "started"
 
@@ -177,7 +182,7 @@ class DirectCanReader:
                     "connected": True,
                     "source": "can_direct",
                     "state": "CAN_DIRECT",
-                    "torque_enabled": False,
+                    "torque_disabled": False,
                     "feedback_valid": True,
                     "tracking": False,
                     "loop_hz": round(1.0 / max(1e-3, time.monotonic() - t0), 1),
@@ -206,10 +211,13 @@ class DirectCanReader:
 
 
 class RemoteArmManager:
-    """Manage run_rebot_vr_rs.py on the robot host."""
+    """Manage one run_rebot_vr_rs.py process (left/can0 or right/can1) on the robot host."""
 
-    def __init__(self, robot_port: str = "can0", python_bin: str = sys.executable) -> None:
-        self.robot_port = robot_port
+    def __init__(self, side: str, can_port: str, vr_port: int, speed_port: int, python_bin: str = sys.executable) -> None:
+        self.side = side
+        self.can_port = can_port
+        self.vr_port = vr_port
+        self.speed_port = speed_port
         self.python_bin = python_bin
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
@@ -231,6 +239,8 @@ class RemoteArmManager:
             if not running and self._proc is not None:
                 self._last_exit_code = self._proc.returncode
             return {
+                "side": self.side,
+                "can_port": self.can_port,
                 "running": running,
                 "pid": self._proc.pid if running and self._proc is not None else None,
                 "session_dir": self._session_dir,
@@ -239,17 +249,17 @@ class RemoteArmManager:
                 "recent_output": list(self._output)[-12:],
             }
 
-    def start(self, *, telemetry_host: str, can_reader: DirectCanReader, hand: str = "right") -> tuple[bool, str]:
-        if hand not in ("left", "right"):
-            hand = "right"
+    def start(self, *, telemetry_host: str, can_reader: DirectCanReader, can_port: str | None = None) -> tuple[bool, str]:
+        if can_port:
+            self.can_port = can_port
         with self._lock:
             if self._is_running_unlocked():
-                return True, f"机械臂控制程序已在运行 (PID {self._proc.pid})"
+                return True, f"{self.side} ({self.can_port}) 已在运行 (PID {self._proc.pid})"
 
         can_reader.stop()
-        up, detail = _try_bring_up_can0()
+        up, detail = _try_bring_up_can(self.can_port)
         if not up:
-            msg = f"远程主机 can0 未就绪 ({detail})，请先执行 setup_linux_can_and_agent.sh"
+            msg = f"远程主机 {self.can_port} 未就绪 ({detail})，请先执行 setup_linux_can_and_agent.sh"
             with self._lock:
                 self._last_error = msg
             return False, msg
@@ -259,15 +269,17 @@ class RemoteArmManager:
         if not runner.is_file() or not cfg.is_file():
             return False, f"远程主机缺少脚本或配置: {runner}"
 
-        session_dir = _session_root() / datetime.now().strftime("%Y%m%d_%H%M%S")
+        session_dir = _session_root() / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{self.side}_{self.can_port}"
         session_dir.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ)
         env["PYTHONUNBUFFERED"] = "1"
         cmd = [
             self.python_bin,
             str(runner),
-            "--robot-port", self.robot_port,
-            "--hand", hand,
+            "--robot-port", self.can_port,
+            "--hand", self.side,
+            "--port", str(self.vr_port),
+            "--speed-port", str(self.speed_port),
             "--rs-zero-confirmed",
             "--control-config", str(cfg),
             "--telemetry-host", telemetry_host,
@@ -286,7 +298,7 @@ class RemoteArmManager:
         except Exception as exc:
             with self._lock:
                 self._last_error = str(exc)
-            return False, f"启动机械臂程序失败: {exc}"
+            return False, f"启动 {self.side} ({self.can_port}) 失败: {exc}"
 
         with self._lock:
             self._proc = proc
@@ -309,14 +321,14 @@ class RemoteArmManager:
                     tail = " | ".join(list(self._output)[-3:])
                     self._last_error = f"进程退出 (code={rc}): {tail}" if tail else f"进程异常退出 (code={rc})"
 
-        threading.Thread(target=_pump, name="remote-arm-stdout", daemon=True).start()
-        return True, f"已在远程主机启动 (PID {proc.pid}, telemetry -> {telemetry_host})"
+        threading.Thread(target=_pump, name=f"remote-arm-{self.side}-stdout", daemon=True).start()
+        return True, f"已启动 {self.side} ({self.can_port}, PID {proc.pid})"
 
     def stop(self) -> tuple[bool, str]:
         with self._lock:
             proc = self._proc
             if proc is None or proc.poll() is not None:
-                return True, "机械臂控制程序未运行"
+                return True, f"{self.side} ({self.can_port}) 未运行"
         try:
             proc.send_signal(signal.SIGINT)
             try:
@@ -327,9 +339,9 @@ class RemoteArmManager:
                     proc.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-            return True, "已停止远程机械臂控制程序"
+            return True, f"已停止 {self.side} ({self.can_port})"
         except Exception as exc:
-            return False, f"停止失败: {exc}"
+            return False, f"停止 {self.side} 失败: {exc}"
 
 
 def _list_sessions() -> list[dict[str, Any]]:
@@ -401,7 +413,7 @@ def _read_session_detail(sid: str) -> dict[str, Any] | None:
     }
 
 
-def make_handler(arm_mgr: RemoteArmManager, can_reader: DirectCanReader):
+def make_handler(arm_mgrs: dict[str, RemoteArmManager], can_readers: dict[str, DirectCanReader]):
     class AgentHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -418,44 +430,67 @@ def make_handler(arm_mgr: RemoteArmManager, can_reader: DirectCanReader):
             parsed = urlparse(self.path)
             path = parsed.path
             qs = parse_qs(parsed.query)
+            hand = (qs.get("hand") or qs.get("side") or ["right"])[0].strip().lower()
+            if hand not in ("left", "right"):
+                hand = "right"
 
             if path == "/api/health":
-                up, detail = _check_can0_status()
-                self._send_json(HTTPStatus.OK, {"ok": True, "platform": platform.system(), "can0_up": up, "can0_detail": detail})
+                up0, d0 = _check_can_status("can0")
+                up1, d1 = _check_can_status("can1")
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "platform": platform.system(), "can0_up": up0, "can0_detail": d0, "can1_up": up1, "can1_detail": d1},
+                )
                 return
             if path == "/api/status":
-                up, detail = _check_can0_status()
+                up0, d0 = _check_can_status("can0")
+                up1, d1 = _check_can_status("can1")
+                arms_status = {}
+                for s in ("left", "right"):
+                    iface = arm_mgrs[s].can_port
+                    up_s, det_s = _check_can_status(iface)
+                    arms_status[s] = {
+                        "can_port": iface,
+                        "can_up": up_s,
+                        "can_detail": det_s,
+                        "arm_proc": arm_mgrs[s].snapshot(),
+                        "can_poll": can_readers[s].snapshot(),
+                    }
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "ok": True,
                         "platform": platform.system(),
-                        "can0_up": up,
-                        "can0_detail": detail,
-                        "arm_proc": arm_mgr.snapshot(),
-                        "can_poll": can_reader.snapshot(),
+                        "can0_up": up0,
+                        "can0_detail": d0,
+                        "can1_up": up1,
+                        "can1_detail": d1,
+                        "arms": arms_status,
+                        "arm_proc": arm_mgrs[hand].snapshot(),
+                        "can_poll": can_readers[hand].snapshot(),
                     },
                 )
                 return
             if path == "/api/arm/start":
                 th = (qs.get("telemetry_host") or [""])[0].strip() or self.client_address[0]
-                hand = (qs.get("hand") or ["right"])[0].strip().lower()
-                if hand not in ("left", "right"):
-                    hand = "right"
-                ok, msg = arm_mgr.start(telemetry_host=th, can_reader=can_reader, hand=hand)
-                self._send_json(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, {"ok": ok, "message": msg, "hand": hand, "arm_proc": arm_mgr.snapshot()})
+                can_port = (qs.get("can_port") or [""])[0].strip() or None
+                ok, msg = arm_mgrs[hand].start(telemetry_host=th, can_reader=can_readers[hand], can_port=can_port)
+                self._send_json(
+                    HTTPStatus.OK if ok else HTTPStatus.CONFLICT,
+                    {"ok": ok, "message": msg, "hand": hand, "arm_proc": arm_mgrs[hand].snapshot()},
+                )
                 return
             if path == "/api/arm/stop":
-                ok, msg = arm_mgr.stop()
-                self._send_json(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, {"ok": ok, "message": msg, "arm_proc": arm_mgr.snapshot()})
+                ok, msg = arm_mgrs[hand].stop()
+                self._send_json(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, {"ok": ok, "message": msg, "hand": hand, "arm_proc": arm_mgrs[hand].snapshot()})
                 return
             if path == "/api/can/start":
-                ok, msg = can_reader.start(arm_running=arm_mgr.is_running())
-                self._send_json(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, {"ok": ok, "message": msg, "can_poll": can_reader.snapshot()})
+                ok, msg = can_readers[hand].start(arm_running=arm_mgrs[hand].is_running())
+                self._send_json(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, {"ok": ok, "message": msg, "hand": hand, "can_poll": can_readers[hand].snapshot()})
                 return
             if path == "/api/can/stop":
-                can_reader.stop()
-                self._send_json(HTTPStatus.OK, {"ok": True, "message": "stopped", "can_poll": can_reader.snapshot()})
+                can_readers[hand].stop()
+                self._send_json(HTTPStatus.OK, {"ok": True, "message": "stopped", "hand": hand, "can_poll": can_readers[hand].snapshot()})
                 return
             if path == "/api/logs/sessions":
                 self._send_json(HTTPStatus.OK, {"sessions": _list_sessions()})
@@ -474,25 +509,39 @@ def make_handler(arm_mgr: RemoteArmManager, can_reader: DirectCanReader):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="ReBot B601-RS Remote Linux Host Agent")
+    parser = argparse.ArgumentParser(description="ReBot B601-RS Remote Linux Host Agent (Dual-Arm can0 + can1)")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8770)
-    parser.add_argument("--robot-port", default="can0")
+    parser.add_argument("--left-can", default="can0")
+    parser.add_argument("--right-can", default="can1")
     parser.add_argument("--python", default=sys.executable)
     args = parser.parse_args()
 
-    arm_mgr = RemoteArmManager(robot_port=args.robot_port, python_bin=args.python)
-    can_reader = DirectCanReader(port=args.robot_port)
-    up, detail = _check_can0_status()
-    print(f"[ReBot Agent] Listening on http://{args.host}:{args.port} (robot_port={args.robot_port}, can0={detail}, up={up})", flush=True)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(arm_mgr, can_reader))
+    arm_mgrs = {
+        "left": RemoteArmManager("left", args.left_can, SIDE_PORTS["left"]["vr_port"], SIDE_PORTS["left"]["speed_port"], python_bin=args.python),
+        "right": RemoteArmManager("right", args.right_can, SIDE_PORTS["right"]["vr_port"], SIDE_PORTS["right"]["speed_port"], python_bin=args.python),
+    }
+    can_readers = {
+        "left": DirectCanReader(port=args.left_can),
+        "right": DirectCanReader(port=args.right_can),
+    }
+    up0, d0 = _check_can_status(args.left_can)
+    up1, d1 = _check_can_status(args.right_can)
+    print(
+        f"[ReBot Agent] Listening on http://{args.host}:{args.port} "
+        f"(left={args.left_can} up={up0} [{d0}], right={args.right_can} up={up1} [{d1}])",
+        flush=True,
+    )
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(arm_mgrs, can_readers))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        can_reader.stop()
-        arm_mgr.stop()
+        for cr in can_readers.values():
+            cr.stop()
+        for am in arm_mgrs.values():
+            am.stop()
         server.server_close()
 
 
